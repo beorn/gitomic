@@ -99,6 +99,15 @@ async function openTemporary(
 }
 
 /**
+ * The directory name of the kept repository for `source`: the SHA-256 of the source string exactly as given (its
+ * configured `remote.origin.url`), plus `.git`. Exported so a reader that must recognise a kept copy, such as hh's
+ * backup selection (hh 34539), derives it from this one rule instead of a copy of it.
+ */
+export function keptRepositoryName(source: string): string {
+  return `${createHash("sha256").update(source).digest("hex")}.git`
+}
+
+/**
  * The kept repository for `source` under `cacheDir`. It is built at most once,
  * in a sibling directory named for this process, then renamed into place; an
  * open that loses that race drops its own build and uses the winner's. Builds
@@ -110,7 +119,7 @@ async function openKept(
   seed: string | undefined,
   timeoutMs: number,
 ): Promise<OpenedRemoteRepository> {
-  const repo = join(cacheDir, `${createHash("sha256").update(source).digest("hex")}.git`)
+  const repo = join(cacheDir, keptRepositoryName(source))
   const firstCreatedDirectory = fs.mkdirSync(cacheDir, { recursive: true })
   sweepAbandonedBuilds(cacheDir)
   if (!fs.existsSync(repo)) {

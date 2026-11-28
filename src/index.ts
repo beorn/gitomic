@@ -149,7 +149,12 @@ export {
   type RunGitOptions,
   type ShellBackendOptions,
 } from "./shell.ts"
-export { openRemoteRepository, type OpenedRemoteRepository, type OpenRemoteRepositoryOptions } from "./repository.ts"
+export {
+  keptRepositoryName,
+  openRemoteRepository,
+  type OpenedRemoteRepository,
+  type OpenRemoteRepositoryOptions,
+} from "./repository.ts"
 export {
   GRAPH_LAYER_GRACE,
   KEPT_STORE_UNINDEXED_PACK_LIMIT,

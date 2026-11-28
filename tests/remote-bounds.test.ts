@@ -17,7 +17,15 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import { afterEach, describe, expect, test, vi } from "vitest"
 import { tempTree } from "removely"
 
-import { createShellBackend, GitTimeout, open, openRemoteRepository, runCommand, runGit } from "../src/index.js"
+import {
+  createShellBackend,
+  GitTimeout,
+  keptRepositoryName,
+  open,
+  openRemoteRepository,
+  runCommand,
+  runGit,
+} from "../src/index.js"
 import { createBareRepo, createRemoteRepos, createWorktreeRepo, git, gitFrom } from "./helpers/git.js"
 
 const INDEX = fileURLToPath(new URL("../src/index.ts", import.meta.url))
@@ -473,6 +481,8 @@ describe("a kept remote repository", () => {
       second[Symbol.dispose]()
       expect(second.repo).toBe(first.repo)
       expect(await readdir(cacheDir)).toEqual([`${createHash("sha256").update(source).digest("hex")}.git`])
+      // hh 34539: the exported name is the one openKept uses, so the backup selection can recognise a kept copy.
+      expect(keptRepositoryName(source)).toBe(`${createHash("sha256").update(source).digest("hex")}.git`)
     } finally {
       await rm(join(cacheDir, ".."), { recursive: true, force: true })
       await rm(`${fixture.repo}.moved`, { recursive: true, force: true })
