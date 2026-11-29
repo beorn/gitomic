@@ -2,8 +2,8 @@
 // tree object without syncing the file, and the directory sync that follows makes only its NAME durable, so a power
 // cut leaves the ref naming trees whose contents are gone (hh 39555).
 // @level l2
-// @consumer every store that commits through the shell backend: the durability boundary between a written object and
-// the ref that publishes it
+// @consumer every store that commits through the shell backend: the boundary between a written object and the ref that publishes it
+// @testonly none
 /**
  * @reach fs-walk <fixture-only: disposable bare stores under the OS temp directory, driven through one traced child>
  */
