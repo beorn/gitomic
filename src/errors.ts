@@ -21,10 +21,16 @@ export class Conflict extends Error {
   override readonly name = "Conflict"
   /** Refs that moved during acquisition or whose publish lease was lost; empty otherwise. */
   readonly refs: readonly string[]
+  /**
+   * Whether a ref sits at a value this transaction did not lease (true), rather than a lock its holder will release
+   * (false). A stale lease cannot be won by publishing the same expectation again.
+   */
+  readonly stale: boolean
 
-  constructor(message?: string, options?: ErrorOptions & { refs?: readonly string[] }) {
+  constructor(message?: string, options?: ErrorOptions & { refs?: readonly string[]; stale?: boolean }) {
     super(message, options)
     this.refs = options?.refs ?? []
+    this.stale = options?.stale ?? false
   }
 }
 
@@ -47,6 +53,37 @@ export class RetriesExhausted extends Error {
     )
     this.retries = retries
     this.budgetMs = budgetMs
+  }
+}
+
+/**
+ * A round that would republish the commit the previous round already failed to land, onto a tip that did not move.
+ * Nothing of this transaction is on the ref, and replaying the same publish can only lose the same lease again, so the
+ * loop refuses at once instead of spending its time budget. A definite no: nothing landed, and a retry with the same
+ * plan cannot succeed.
+ */
+export class TransactionMadeNoProgress extends Error {
+  readonly label: string
+  /** The tip the previous round published onto and this round reads again. */
+  readonly tip: Oid | null
+  /** The commit both rounds tried to publish. */
+  readonly candidate: Oid
+  /** How many contended publishes this transaction had lost when the repeat was refused. */
+  readonly retries: number
+  override readonly name = "TransactionMadeNoProgress"
+  /** Stable machine key; the same string across every backend and release. */
+  readonly code = "transaction-made-no-progress" as const
+
+  constructor(label: string, tip: Oid | null, candidate: Oid, retries: number, options?: ErrorOptions) {
+    super(
+      `transaction to ${label} made no progress: round ${retries + 1} would republish ${candidate} onto ${tip ?? "an absent ref"} again, ` +
+        `where the previous round lost its lease and the tip did not move; nothing landed, and the same plan cannot succeed`,
+      options,
+    )
+    this.label = label
+    this.tip = tip
+    this.candidate = candidate
+    this.retries = retries
   }
 }
 

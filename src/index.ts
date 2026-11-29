@@ -40,6 +40,7 @@ import {
   RetriesExhausted,
   TreePathCollision,
 } from "./errors.ts"
+export { TransactionMadeNoProgress } from "./errors.ts"
 import { cloneIdent, GITOMIC_IDENT, validateOid } from "./git-object.ts"
 import { assertTreeShape, isPublicPath, normalizePath, normalizePrefix } from "./path.ts"
 export { assertRegularBlob, invalidTreePathReason } from "./path.ts"
@@ -460,8 +461,15 @@ type StoreContext = {
   refresh(reason: "initial" | "after-rejection" | "after-unknown"): Promise<Oid>
   /** `refresh` plus the tips of `fetch`'s refs (null: absent), read in the same fetch on a remote store. */
   refreshWith(fetch: readonly string[]): Promise<{ readonly tip: Oid; readonly tips: ReadonlyMap<string, Oid> }>
-  /** false = a lost lease, retry; otherwise landed, with what the kept ref did when the publish moved it. */
-  publish(next: Oid, expected: Oid, beside: readonly RefUpdate[]): Promise<false | { readonly kept?: KeptCopy }>
+  /**
+   * A landed publish, with what the kept ref did when it moved the ref; otherwise a lost lease, saying whether a ref
+   * sits at another value (`stale`: publishing the same expectation again cannot win) or holds a lock.
+   */
+  publish(
+    next: Oid,
+    expected: Oid,
+    beside: readonly RefUpdate[],
+  ): Promise<{ readonly landed: true; readonly kept?: KeptCopy } | { readonly landed: false; readonly stale: boolean }>
   nextSeq(): number
 }
 /** Validate `TransactOptions.fetch` at the call: full names, not the store's ref, no repeats, a backend that can read them. */
@@ -588,7 +596,12 @@ async function prepareStore(options: OpenOptions): Promise<StoreContext> {
   }
   let refresh: StoreContext["refresh"]
   let refreshWith: StoreContext["refreshWith"]
-  let swap: (next: Oid, expected: Oid) => Promise<false | { readonly kept?: KeptCopy }>
+  let swap: (
+    next: Oid,
+    expected: Oid,
+  ) => Promise<
+    { readonly landed: true; readonly kept?: KeptCopy } | { readonly landed: false; readonly stale: boolean }
+  >
   if (remote === undefined) {
     refresh = readLocal
     refreshWith = async (fetch) => {
@@ -603,10 +616,13 @@ async function prepareStore(options: OpenOptions): Promise<StoreContext> {
       }
       return { tip, tips }
     }
-    // A local store has no kept copy: its ref IS the store. "moved" and "locked" are both a lost lease here, and the
-    // loop re-reads and retries within its budget, as before RefSwap existed; the held-lock throw is the kept copy's
+    // A local store has no kept copy: its ref IS the store. "moved" is a stale lease no identical retry can win;
+    // "locked" is a lock its holder releases, so the same retry can win. The held-lock throw is the kept copy's
     // (the remote branch's refresh), not this ref's (hh 25615, @cto P4).
-    swap = async (next, expected) => (await backend.compareAndSwap(repo, ref, next, expected)) === "swapped" && {}
+    swap = async (next, expected) => {
+      const swap = await backend.compareAndSwap(repo, ref, next, expected)
+      return swap === "swapped" ? { landed: true } : { landed: false, stale: swap === "moved" }
+    }
   } else {
     const fetchRemote = backend.fetchRemote
     const compareAndSwapRemote = backend.compareAndSwapRemote
@@ -634,9 +650,10 @@ async function prepareStore(options: OpenOptions): Promise<StoreContext> {
       return { tip: backendOid(tip), tips }
     }
     // A lease the remote accepted is landed, whatever the kept copy did afterward; the result carries it (hh 25615).
+    // A remote refuses a lease only when the ref sits at another value, so a lost one is always stale.
     swap = async (next, expected) => {
       const pushed = await compareAndSwapRemote(repo, ref, next, expected, remote)
-      return pushed.landed && { kept: KEPT_COPY[pushed.kept] }
+      return pushed.landed ? { landed: true, kept: KEPT_COPY[pushed.kept] } : { landed: false, stale: true }
     }
   }
   // With beside refs the publish is the backend's MULTI publish of the ref and every beside ref, or none. For
@@ -647,7 +664,9 @@ async function prepareStore(options: OpenOptions): Promise<StoreContext> {
     next: Oid,
     expected: Oid,
     beside: readonly RefUpdate[],
-  ): Promise<false | { readonly kept?: KeptCopy }> => {
+  ): Promise<
+    { readonly landed: true; readonly kept?: KeptCopy } | { readonly landed: false; readonly stale: boolean }
+  > => {
     if (beside.length === 0) return swap(next, expected)
     const multi = backend.publish
     if (multi === undefined) throw new TypeError("beside needs a backend with publish (MULTI)")
@@ -659,11 +678,11 @@ async function prepareStore(options: OpenOptions): Promise<StoreContext> {
         // that cache after this Store's accepted atomic publish. If another
         // process moved it first, the publish still landed: the next attempt
         // re-reads the kept ref, and the result says what happened (hh 25615).
-        return { kept: KEPT_COPY[await backend.compareAndSwap(repo, ref, next, expected)] }
+        return { landed: true, kept: KEPT_COPY[await backend.compareAndSwap(repo, ref, next, expected)] }
       }
-      return {}
+      return { landed: true }
     } catch (error) {
-      if (error instanceof Conflict) return false
+      if (error instanceof Conflict) return { landed: false, stale: error.stale }
       throw error
     }
   }
@@ -747,8 +766,8 @@ async function transactSequenceBody<R>(
           },
     publish: async (next, expected, beside) => {
       const published = await context.publish(next, expected, beside)
-      kept = published === false ? undefined : published.kept
-      return published !== false
+      kept = published.landed ? published.kept : undefined
+      return published
     },
     findTransaction: async (winner, base, instance, seq) =>
       context.backend.findTransaction(context.repo, winner, base, instance, seq),

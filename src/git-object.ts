@@ -437,6 +437,9 @@ export function leaseConflict(lost: readonly LostLease[]): Conflict {
     `${ref} is at ${observed}, not ${isZeroOid(expect) ? "absent" : expect}`
   return new Conflict(`lease lost, nothing published: ${lost.map(describe).join("; ")}`, {
     refs: lost.map(({ ref }) => ref),
+    // A ref that sits at another value is a lease no identical retry can win; a held lock is released by its holder,
+    // so the same retry can. Only the first is a definite stale lease.
+    stale: lost.some(({ observed }) => observed !== "locked"),
   })
 }
 

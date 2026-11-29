@@ -473,14 +473,19 @@ export async function openEvents(options: EventsOptions): Promise<Events> {
    */
   const publishWith =
     (also: readonly RefUpdate[]) =>
-    async (next: Oid, expected: Oid | null): Promise<boolean> => {
+    async (
+      next: Oid,
+      expected: Oid | null,
+    ): Promise<{ readonly landed: true } | { readonly landed: false; readonly stale: boolean }> => {
       try {
         await backend.publish(repo, [{ ref, expect: expected ?? zeroOid(next), oid: next }, ...also], remote)
-        return true
+        return { landed: true }
       } catch (error) {
         // The tool named each lost lease. A lost `also` ref is final: a retry
         // would find it just as stale. The chain alone is the usual race.
-        if (error instanceof Conflict && error.refs.length > 0 && error.refs.every((lost) => lost === ref)) return false
+        if (error instanceof Conflict && error.refs.length > 0 && error.refs.every((lost) => lost === ref)) {
+          return { landed: false, stale: error.stale }
+        }
         throw error
       }
     }
@@ -753,7 +758,12 @@ export async function openEvents(options: EventsOptions): Promise<Events> {
           if (attempted) throw new Error(`${label}: staged events already attempted publication`)
           attempted = true
           const published = await publishWith(shapeAlso(options.also))(next, expected)
-          if (!published) throw new Conflict(`${label}: staged events lost their expected tip`, { refs: [ref] })
+          if (!published.landed) {
+            throw new Conflict(`${label}: staged events lost their expected tip`, {
+              refs: [ref],
+              stale: published.stale,
+            })
+          }
           return { head: next, events: written, retries: 0 }
         },
       }
