@@ -284,8 +284,14 @@ export function createShellRuntime(options: ShellBackendOptions = {}): {
     // reachability ref belongs here — and the README claim must change with it.
     writeCommit: async (repo, input) => {
       const gitdir = await resolveGitDir(repo)
-      const oid = await writeCommit(gitdir, input, baseEnv, signing)
-      await syncCommitDirectories(gitdir, oid, input.changes.size === 0 ? undefined : commitParents(input), baseEnv)
+      const { oid, trees } = await writeCommit(gitdir, input, baseEnv, signing)
+      await syncCommitDirectories(
+        gitdir,
+        oid,
+        input.changes.size === 0 ? undefined : commitParents(input),
+        trees,
+        baseEnv,
+      )
       return oid
     },
     compareAndSwap: async (repo, ref, next, expected) => {
@@ -316,7 +322,7 @@ export function createShellRuntime(options: ShellBackendOptions = {}): {
       let genesis = genesisByGitDir.get(gitdir)
       if (genesis === undefined) {
         genesis = writeGenesis(gitdir, baseEnv).then(async (oid) => {
-          await syncCommitDirectories(gitdir, oid, [], baseEnv)
+          await syncCommitDirectories(gitdir, oid, [], [], baseEnv)
           return oid
         })
         genesisByGitDir.set(gitdir, genesis)
@@ -1349,7 +1355,7 @@ async function writeCommit(
   input: CommitInput,
   baseEnv?: NodeJS.ProcessEnv,
   signing?: { timeoutMs: number },
-): Promise<Oid> {
+): Promise<{ oid: Oid; trees: readonly Oid[] }> {
   rejectLegacyProvenance(input)
   for (const path of input.changes.keys()) assertTreePath(path)
   const parents = commitParents(input)
@@ -1362,17 +1368,21 @@ async function writeCommit(
     const [tree, parentTime] = text(
       await git(repo, ["show", "-s", "--format=%T%x00%ct", input.parent], { baseEnv }),
     ).split("\0")
-    return commitTree(
-      repo,
-      validateOid(tree, "invalid parent tree id"),
-      parents,
-      Number(parentTime),
-      input.time,
-      message,
-      idents,
-      baseEnv,
-      signing,
-    )
+    return {
+      oid: await commitTree(
+        repo,
+        validateOid(tree, "invalid parent tree id"),
+        parents,
+        Number(parentTime),
+        input.time,
+        message,
+        idents,
+        baseEnv,
+        signing,
+      ),
+      // An unchanged tree writes no tree object of its own.
+      trees: [],
+    }
   }
   const [parentTree, parentTime] = text(
     await git(repo, ["show", "-s", "--format=%T%x00%ct", input.parent], { baseEnv }),
@@ -1403,7 +1413,7 @@ async function writeCommit(
     if (blobs.length !== blobFiles.length) {
       throw new Error(`git hash-object returned ${blobs.length} blob ids for ${blobFiles.length} inputs`)
     }
-    const tree = await buildTree(
+    const built = await buildTree(
       repo,
       validateOid(parentTree, "invalid parent tree id"),
       input,
@@ -1411,7 +1421,21 @@ async function writeCommit(
       blobs,
       baseEnv,
     )
-    return await commitTree(repo, tree, parents, Number(parentTime), input.time, message, idents, baseEnv, signing)
+    return {
+      oid: await commitTree(
+        repo,
+        built.root,
+        parents,
+        Number(parentTime),
+        input.time,
+        message,
+        idents,
+        baseEnv,
+        signing,
+      ),
+      // `mktree` writes these without syncing them, so the backend syncs exactly these files before a ref adopts them.
+      trees: built.written,
+    }
   } finally {
     await rm(blobDir, { recursive: true, force: true })
   }
@@ -1452,7 +1476,7 @@ async function buildTree(
   changes: readonly (readonly [string, BlobValue | undefined])[],
   blobs: readonly Oid[],
   baseEnv?: NodeJS.ProcessEnv,
-): Promise<Oid> {
+): Promise<{ root: Oid; written: readonly Oid[] }> {
   const key = (path: string) => Buffer.from(path, "utf8").toString("latin1")
   const path = (raw: string) => Buffer.from(raw, "latin1").toString("utf8")
   const rebuilt = new Set(changes.flatMap(([changed]) => treeAncestors(key(changed))))
@@ -1501,20 +1525,24 @@ async function buildTree(
 
   // Bottom-up: one mktree per depth writes every non-empty rebuilt directory of that depth.
   const levels = byTreeDepth(rebuilt)
+  const written: Oid[] = []
   for (let depth = levels.length - 1; depth >= 0; depth--) {
-    const written = await writeTrees(
+    const atThisDepth = await writeTrees(
       repo,
       (levels[depth] ?? []).filter((dir) => (listings.get(dir) as Map<string, TreeRecord>).size > 0),
       listings,
       baseEnv,
     )
+    written.push(...atThisDepth.values())
     for (const dir of levels[depth] ?? []) {
-      const oid = written.get(dir)
+      const oid = atThisDepth.get(dir)
       if (dir === "") {
-        return (
-          oid ??
-          validateOid(text(await gitWrite(repo, ["mktree", "-z"], { baseEnv, input: "" })), "invalid empty tree id")
+        if (oid !== undefined) return { root: oid, written }
+        const empty = validateOid(
+          text(await gitWrite(repo, ["mktree", "-z"], { baseEnv, input: "" })),
+          "invalid empty tree id",
         )
+        return { root: empty, written: [...written, empty] }
       }
       const parent = listings.get(treeParent(dir)) as Map<string, TreeRecord>
       const holder = parent.get(treeName(dir))
@@ -1632,14 +1660,36 @@ async function listTree(repo: string, tree: Oid, baseEnv?: NodeJS.ProcessEnv): P
   return entries
 }
 
-/** Git synced loose-object bytes; now sync the names before any ref adopts them. */
+/**
+ * Sync the loose tree files 39555 found unsynced, then every written object's name, before any ref adopts them.
+ *
+ * `hash-object -w` (blobs, the commit) and `commit-tree` sync their own files under `core.fsync`; `mktree -z --batch`
+ * writes a tree object WITHOUT syncing it, and the directory syncs below make only its name durable. So each tree this
+ * commit wrote is fsynced here by name, then every new object's directory, then `objects` itself.
+ */
 async function syncCommitDirectories(
   repo: string,
   oid: Oid,
   parents: readonly Oid[] | undefined,
+  trees: readonly Oid[],
   baseEnv?: NodeJS.ProcessEnv,
 ): Promise<void> {
   if (process.platform !== "linux") return
+  for (const tree of new Set(trees)) {
+    const directory = join(repo, "objects", tree.slice(0, 2))
+    try {
+      // A packed or virtual empty-tree object has no loose filename for this write to sync.
+      const handle = await fs.promises.open(join(directory, tree.slice(2)), "r")
+      try {
+        await handle.sync()
+      } finally {
+        await handle.close()
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
+      throw error
+    }
+  }
   // An unchanged content tree writes only its commit. Preserve the event path's
   // process budget; genesis and content writes also discover their written trees.
   const objects =
@@ -1656,11 +1706,10 @@ async function syncCommitDirectories(
   for (const object of objects) {
     validateOid(object)
     const directory = join(repo, "objects", object.slice(0, 2))
+    const file = join(directory, object.slice(2))
     try {
-      await fs.promises.stat(join(directory, object.slice(2)))
+      await fs.promises.stat(file)
     } catch (error) {
-      // rev-list proved it exists in Git's object database; packed and virtual
-      // empty-tree objects have no loose filename for this write to sync.
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
       throw error
     }
