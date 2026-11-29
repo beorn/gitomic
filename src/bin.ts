@@ -1425,6 +1425,13 @@ async function runProject(args: string[], stdout: CliWriter, stderr: CliWriter):
   if (outcome.ok) {
     const repairedFrom = outcome.kind === "synchronized" ? outcome.repairedIndexFrom : undefined
     const repaired = repairedFrom === undefined ? "" : ` repaired-from=${repairedFrom}`
+    // 39567: one line per path whose checkout bytes were an intermediate commit's blob of that path, replaced from
+    // the index before the merge. The replaced bytes stay in history, so naming them loses nothing.
+    for (const restored of outcome.kind === "synchronized" ? (outcome.restoredStaleRendering ?? []) : []) {
+      stderr.write(
+        `gitomic: restored stale rendering of ${restored.path} (blob of ${restored.commit.slice(0, 12)}) before projecting\n`,
+      )
+    }
     const preserved =
       outcome.kind === "set-aside"
         ? ` preserveRef=${outcome.preserveRef} localOnly=${JSON.stringify(outcome.localOnly)}`

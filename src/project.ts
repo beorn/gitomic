@@ -113,6 +113,11 @@ export type CheckoutSyncOutcome =
       readonly dirtyPaths: readonly string[]
       /** The ancestor whose tree the index still held; it was carried forward first (25393). */
       readonly repairedIndexFrom?: string
+      /**
+       * Paths whose checkout bytes were an intermediate commit's blob of this same path and were replaced from the
+       * index before the merge (39567). Named so the caller logs one line each; every replaced byte is in history.
+       */
+      readonly restoredStaleRendering?: readonly StaleRendering[]
     }
   /** The ref did not move, so there is nothing to bring forward. */
   | {
@@ -906,6 +911,8 @@ function carryIndexTo(
   // though the stale index still holds `ancestor`. Inspect the skipped commit's delta instead.
   const matching = matchingLandingDirt(repoRoot, ancestor, tip, nulPaths(delta.stdout), baseEnv)
   if (!matching.ok) return refuse(`${ref} in ${repoRoot}: ${matching.detail}. Nothing was changed.`)
+  const restoredFrom = restoreStaleRendered(repoRoot, matching.staleRendered, baseEnv)
+  if (!restoredFrom.ok) return refuse(`${ref} in ${repoRoot}: ${restoredFrom.detail}. Nothing was changed.`)
   const staged = stageAuthoredPaths(repoRoot, ref, ancestor, tip, matching.paths, expected, baseEnv)
   if (!staged.ok) return { ok: false, outcome: staged.outcome }
   if (recovery === true) {
@@ -1076,7 +1083,111 @@ function landedEntry(
   return { ok: true, entry: { mode, oid } }
 }
 
-/** Prove exact matches and name every dirty landing path that Git's two-way merge must not overwrite. */
+/**
+ * The blob ids `path` held at any commit in `from..to` (39567). A checkout whose branch lags the rail can leave an
+ * INTERMEDIATE landed blob of a path in the working tree — the create or append a refused projection never
+ * delivered. Those bytes are the rail's own content at a commit this projection moves past, so they are a stale
+ * rendering and not a local edit: replacing them loses nothing history does not hold.
+ */
+function landedBlobsBetween(
+  repoRoot: string,
+  from: string,
+  to: string,
+  path: string,
+  baseEnv?: NodeJS.ProcessEnv,
+):
+  | { readonly ok: true; readonly blobs: ReadonlyMap<string, string> }
+  | { readonly ok: false; readonly detail: string } {
+  const touching = git(repoRoot, readonlyArgs(["rev-list", `${from}..${to}`, "--", path]), undefined, baseEnv)
+  if (touching.status !== 0) {
+    return { ok: false, detail: `reading the commits of ${path} in ${from}..${to}: ${gitDetail(touching)}` }
+  }
+  const commits = touching.stdout.split("\n").filter(Boolean)
+  if (commits.length === 0) return { ok: true, blobs: new Map() }
+  const asked = spawnProjectionGit(
+    repoRoot,
+    ["cat-file", "--batch-check"],
+    {
+      encoding: "utf8",
+      env: { LC_ALL: "C" },
+      input: `${commits.map((commit) => `${commit}:${path}`).join("\n")}\n`,
+    },
+    baseEnv,
+  )
+  if (asked.status !== 0) {
+    const detail = asked.stderr || asked.stdout || `git exited ${asked.status ?? "without a status"}`
+    return { ok: false, detail: `reading ${path}'s entries in ${from}..${to}: ${detail}` }
+  }
+  // One answer line per asked commit, in order: `rev-list` lists newest first, and the first commit to hold a blob is
+  // the one the log line names.
+  const blobs = new Map<string, string>()
+  for (const [index, line] of asked.stdout.split("\n").entries()) {
+    const [oid, type] = line.split(" ")
+    const commit = commits[index]
+    if (type === "blob" && oid !== undefined && commit !== undefined && !blobs.has(oid)) blobs.set(oid, commit)
+  }
+  return { ok: true, blobs }
+}
+
+/**
+ * A checkout path holding the blob an INTERMEDIATE commit of the projection put there (39567): the rail's own
+ * content, not a local edit. `commit` is the commit whose blob the checkout held, named so the log line can say
+ * which one. If the projection's own compare-and-swap then loses, the bytes this replaced are still in history.
+ */
+interface StaleRendering {
+  readonly path: string
+  readonly commit: string
+}
+
+/**
+ * Put the index's bytes back over a checkout file whose content is a landed blob of an intermediate commit (39567),
+ * or remove it when the lagging HEAD does not track the path at all (an undelivered create). The index itself is
+ * untouched: after this the path is clean against it and the projection moves it to its landing normally.
+ */
+function restoreStaleRendered(
+  repoRoot: string,
+  rendered: readonly StaleRendering[],
+  baseEnv?: NodeJS.ProcessEnv,
+):
+  | { readonly ok: true; readonly restored: readonly StaleRendering[] }
+  | { readonly ok: false; readonly detail: string } {
+  if (rendered.length === 0) return { ok: true, restored: [] }
+  const paths = rendered.map((entry) => entry.path)
+  const top = git(repoRoot, readonlyArgs(["rev-parse", "--show-toplevel"]), undefined, baseEnv)
+  if (top.status !== 0 || top.stdout === "") {
+    return { ok: false, detail: `reading the checkout's top level: ${gitDetail(top)}` }
+  }
+  const topLevel = top.stdout.trim()
+  const tracked = git(topLevel, readonlyArgs(["ls-files", "-z", "--", ...paths]), undefined, baseEnv)
+  if (tracked.status !== 0) {
+    return { ok: false, detail: `reading which of [${paths.join(", ")}] the index tracks: ${gitDetail(tracked)}` }
+  }
+  const indexed = new Set(nulPaths(tracked.stdout))
+  const present = paths.filter((path) => indexed.has(path))
+  if (present.length > 0) {
+    const written = git(topLevel, ["checkout-index", "-f", "-u", "--", ...present], undefined, baseEnv)
+    if (written.status !== 0) {
+      return { ok: false, detail: `restoring [${present.join(", ")}] from the index: ${gitDetail(written)}` }
+    }
+  }
+  for (const path of paths) {
+    if (indexed.has(path)) continue
+    try {
+      rmSync(join(topLevel, path), { force: true })
+    } catch (error) {
+      return {
+        ok: false,
+        detail: `removing the untracked landed-intermediate path ${path}: ${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+  }
+  return { ok: true, restored: rendered }
+}
+
+/**
+ * Prove exact matches, name every dirty landing path that Git's two-way merge must not overwrite, and separate the
+ * paths whose checkout bytes are the rail's own content from an intermediate commit of this projection (39567).
+ */
 function matchingLandingDirt(
   repoRoot: string,
   from: string,
@@ -1084,7 +1195,12 @@ function matchingLandingDirt(
   dirtyPaths: readonly string[],
   baseEnv?: NodeJS.ProcessEnv,
 ):
-  | { readonly ok: true; readonly paths: string[]; readonly blockers: string[] }
+  | {
+      readonly ok: true
+      readonly paths: string[]
+      readonly blockers: string[]
+      readonly staleRendered: StaleRendering[]
+    }
   | { readonly ok: false; readonly detail: string } {
   const top = git(repoRoot, readonlyArgs(["rev-parse", "--show-toplevel"]), undefined, baseEnv)
   if (top.status !== 0 || top.stdout === "") {
@@ -1100,7 +1216,7 @@ function matchingLandingDirt(
   if (changed.status !== 0) return { ok: false, detail: `reading the landing's changed paths: ${gitDetail(changed)}` }
   const landingPaths = new Set(nulPaths(changed.stdout))
   const candidates = dirtyPaths.filter((path) => landingPaths.has(path))
-  if (candidates.length === 0) return { ok: true, paths: [], blockers: [] }
+  if (candidates.length === 0) return { ok: true, paths: [], blockers: [], staleRendered: [] }
   const listed = git(
     topLevel,
     readonlyArgs(["ls-tree", "--full-tree", "-z", to, "--", ...candidates]),
@@ -1116,6 +1232,7 @@ function matchingLandingDirt(
   }
   const paths: string[] = []
   const blockers: string[] = []
+  const staleRendered: StaleRendering[] = []
   for (const path of candidates) {
     let stat: ReturnType<typeof lstatSync> | undefined
     try {
@@ -1158,8 +1275,15 @@ function matchingLandingDirt(
       try {
         const filtered = filteredCheckoutBlob(topLevel, path, readFileSync(join(topLevel, path)), baseEnv)
         if (filtered.status !== 0) return { ok: false, detail: `clean-filtering ${path}: ${gitDetail(filtered)}` }
-        if (filtered.stdout.trim() === target.oid) paths.push(path)
-        else blockers.push(path)
+        const checkoutOid = filtered.stdout.trim()
+        if (checkoutOid === target.oid) paths.push(path)
+        else {
+          const landed = landedBlobsBetween(topLevel, from, to, path, baseEnv)
+          if (!landed.ok) return { ok: false, detail: landed.detail }
+          const commit = landed.blobs.get(checkoutOid)
+          if (commit === undefined) blockers.push(path)
+          else staleRendered.push({ path, commit })
+        }
       } catch (error) {
         return { ok: false, detail: `reading ${path}: ${error instanceof Error ? error.message : String(error)}` }
       }
@@ -1167,7 +1291,7 @@ function matchingLandingDirt(
       blockers.push(path)
     }
   }
-  return { ok: true, paths, blockers }
+  return { ok: true, paths, blockers, staleRendered }
 }
 
 /**
@@ -1477,7 +1601,7 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
   const repaired = carried.repairedIndexFrom === undefined ? {} : { repairedIndexFrom: carried.repairedIndexFrom }
   const matching =
     from === to
-      ? { ok: true as const, paths: [], blockers: [] }
+      ? { ok: true as const, paths: [], blockers: [], staleRendered: [] }
       : matchingLandingDirt(repoRoot, from, to, carried.expectedDirtyPaths, baseEnv)
   if (!matching.ok) {
     return {
@@ -1486,6 +1610,19 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
       error: `${ref} in ${repoRoot}: ${matching.detail}. Nothing was changed.`,
     }
   }
+  const restoredFrom = restoreStaleRendered(repoRoot, matching.staleRendered, baseEnv)
+  if (!restoredFrom.ok) {
+    return {
+      ok: false,
+      kind: "dirt-unverifiable",
+      error: `${ref} in ${repoRoot}: ${restoredFrom.detail}. Nothing was changed.`,
+    }
+  }
+  // A path restored from the index is clean against it again, so it is no longer dirt this projection preserves.
+  const restoredFacts = restoredFrom.restored.length === 0 ? {} : { restoredStaleRendering: restoredFrom.restored }
+  const stale = new Set(matching.staleRendered.map((entry) => entry.path))
+  const expectedDirtyPaths =
+    stale.size === 0 ? carried.expectedDirtyPaths : carried.expectedDirtyPaths.filter((path) => !stale.has(path))
   const stagedPaths =
     request.recovery === true ? [] : [...new Set([...(request.authoredPaths ?? []), ...matching.paths])]
   const authored = stageAuthoredPaths(
@@ -1494,7 +1631,7 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
     from,
     to,
     stagedPaths,
-    carried.expectedDirtyPaths,
+    expectedDirtyPaths,
     baseEnv,
     carried.normalized,
   )
@@ -1505,7 +1642,7 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
     return {
       ok: false,
       kind: "worktree-update-refused",
-      expectedDirtyPaths: [...carried.expectedDirtyPaths].sort(),
+      expectedDirtyPaths: [...expectedDirtyPaths].sort(),
       gitDetail: `preflight overlap [${matching.blockers.join(", ")}]`,
       error:
         `${ref} in ${repoRoot}: ${from} -> ${to} would overwrite locally edited or removed paths ` +
@@ -1578,7 +1715,13 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
     }
     // A repaired index DID move, so the outcome says so: current only when nothing was brought forward.
     if (carried.repairedIndexFrom !== undefined) {
-      return { ok: true, kind: "synchronized", dirtyPaths: current.paths, repairedIndexFrom: carried.repairedIndexFrom }
+      return {
+        ok: true,
+        kind: "synchronized",
+        dirtyPaths: current.paths,
+        repairedIndexFrom: carried.repairedIndexFrom,
+        ...restoredFacts,
+      }
     }
     return { ok: true, kind: "already-current", dirtyPaths: current.paths }
   }
@@ -1683,7 +1826,7 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
         `[${remaining.paths.join(", ")}].`,
     }
   }
-  return { ok: true, kind: "synchronized", dirtyPaths: remaining.paths, ...repaired }
+  return { ok: true, kind: "synchronized", dirtyPaths: remaining.paths, ...repaired, ...restoredFacts }
 }
 
 export interface RemoteFirstProjectionRequest {
@@ -1979,6 +2122,18 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
       error: `${ref} in ${repoRoot}: ${matching.detail}. Nothing was changed.`,
     }
   }
+  const restoredPreflight = restoreStaleRendered(repoRoot, matching.staleRendered)
+  if (!restoredPreflight.ok) {
+    return {
+      ok: false,
+      kind: "dirt-unverifiable",
+      error: `${ref} in ${repoRoot}: ${restoredPreflight.detail}. Nothing was changed.`,
+    }
+  }
+  // A path restored from the index is clean against it again, so it is no longer dirt this projection preserves.
+  const stale = new Set(matching.staleRendered.map((entry) => entry.path))
+  const remainingDirtyPaths =
+    stale.size === 0 ? expectedDirtyPaths : expectedDirtyPaths.filter((path) => !stale.has(path))
   const stagedPaths = request.recovery === true ? [] : [...new Set([...authoredPaths, ...matching.paths])]
   const authored = stageAuthoredPaths(
     repoRoot,
@@ -1986,7 +2141,7 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
     localTip,
     to,
     stagedPaths,
-    expectedDirtyPaths,
+    remainingDirtyPaths,
     undefined,
     carried.normalized,
   )
@@ -1997,7 +2152,7 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
     return {
       ok: false,
       kind: "worktree-update-refused",
-      expectedDirtyPaths: [...expectedDirtyPaths].sort(),
+      expectedDirtyPaths: [...remainingDirtyPaths].sort(),
       gitDetail: `preflight overlap [${matching.blockers.join(", ")}]`,
       error:
         `${ref} in ${repoRoot}: commit ${to} would overwrite locally edited or removed paths ` +
@@ -2110,6 +2265,16 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
     expectedDirtyPaths: authored.expectedDirtyPaths,
     recovery: request.recovery,
   })
+  // The restore ran in the preflight, so a second pass over the now-clean path reports nothing: carry the paths
+  // this projection restored into the outcome it reports (39567). A checkout whose bytes changed is not "current".
+  const restorations = restoredPreflight.restored
+  const restoredOutcome = (outcome: RemoteFirstProjectionOutcome): RemoteFirstProjectionOutcome => {
+    if (restorations.length === 0 || !outcome.ok) return outcome
+    if (outcome.kind === "synchronized") return { ...outcome, restoredStaleRendering: restorations }
+    if (outcome.kind === "already-current")
+      return { ...outcome, kind: "synchronized", restoredStaleRendering: restorations }
+    return outcome
+  }
   // The verification delegate receives from=to in recovery, but the whole operation entered at localTip.
   // Its failure must not imply that the earlier successful transition and ref advance did not happen.
   if (request.recovery === true && !verified.ok) {
@@ -2126,10 +2291,12 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
         ),
     }
   }
-  return reported(
-    request.recovery === true && verified.ok && verified.kind === "already-current"
-      ? { ...verified, kind: "synchronized" }
-      : verified,
+  return restoredOutcome(
+    reported(
+      request.recovery === true && verified.ok && verified.kind === "already-current"
+        ? { ...verified, kind: "synchronized" }
+        : verified,
+    ),
   )
 }
 
@@ -2534,8 +2701,13 @@ function selectOldBlockingPaths(
     }
     const matching = matchingLandingDirt(repoRoot, landing.from, landing.to, blockers)
     if (!matching.ok) return { ok: false, error: matching.detail }
-    // Locally committed paths must be cleared before the repair rewinds to its base, even when target-equal.
-    const excluded = new Set(matching.paths.filter((path) => !localOnlyPaths.has(path)))
+    // Locally committed paths must be cleared before the repair rewinds to its base, even when target-equal. A path
+    // holding an intermediate landed blob (39567) needs no capture either: the rewind restores its base content.
+    const excluded = new Set(
+      [...matching.paths, ...matching.staleRendered.map((entry) => entry.path)].filter(
+        (path) => !localOnlyPaths.has(path),
+      ),
+    )
     const captures: CapturedPath[] = []
     for (const path of blockers) {
       if (excluded.has(path)) continue

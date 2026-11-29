@@ -2434,6 +2434,54 @@ describe("gitomic project and checkout synchronization", () => {
       expect(result.stderr).toContain("kind=worktree-update-refused")
     })
 
+    // 39567: a checkout whose branch lags the rail can hold, at a tracked path, the blob an INTERMEDIATE commit of
+    // this same projection introduced there. That is a stale rendering of the rail, not a local edit: refusing it
+    // froze every later landing on the same path until a daemon restart.
+    test("a landed intermediate blob left in the worktree does not refuse the projection (39567)", async () => {
+      const { checkout, landAtOrigin } = remoteFixture()
+      landAtOrigin("tracked.md", "# intermediate landing\n")
+      writeFileSync(join(checkout, "tracked.md"), "# intermediate landing\n")
+      const tip = landAtOrigin("tracked.md", "# later landing\n")
+
+      const result = await runCli(["project", checkout])
+      expect(result.code).toBe(0)
+      expect(result.stdout).toContain("kind=synchronized")
+      expect(result.stderr).toContain("restored stale rendering of tracked.md")
+      expect(git(checkout, "rev-parse", "HEAD")).toBe(tip)
+      expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# later landing\n")
+      expect(worktreeDirtyPaths(checkout)).toEqual([])
+    })
+
+    // 39567: the create shape - the path is not in the lagging HEAD at all, so the landed blob sits there as an
+    // untracked file and read-tree refuses "untracked working tree file would be overwritten".
+    test("an untracked file holding a landed blob the rail has moved past is replaced, not refused (39567)", async () => {
+      const { checkout, landAtOrigin } = remoteFixture()
+      landAtOrigin("note.md", "# note\nv1\n")
+      writeFileSync(join(checkout, "note.md"), "# note\nv1\n")
+      const tip = landAtOrigin("note.md", "# note\nv1\nv2\n")
+
+      const result = await runCli(["project", checkout])
+      expect(result.code).toBe(0)
+      expect(git(checkout, "rev-parse", "HEAD")).toBe(tip)
+      expect(readFileSync(join(checkout, "note.md"), "utf8")).toBe("# note\nv1\nv2\n")
+      expect(worktreeDirtyPaths(checkout)).toEqual([])
+    })
+
+    // The guard: content that is no landed blob of the path is a genuine local edit and still refuses, preserved.
+    test("a genuine local edit that is no landed blob still refuses and is preserved (39567)", async () => {
+      const { checkout, landAtOrigin } = remoteFixture()
+      landAtOrigin("tracked.md", "# intermediate landing\n")
+      writeFileSync(join(checkout, "tracked.md"), "# a draft nobody committed\n")
+      const head = git(checkout, "rev-parse", "HEAD")
+      landAtOrigin("tracked.md", "# later landing\n")
+
+      const result = await runCli(["project", checkout])
+      expect(result.code).toBe(4)
+      expect(result.stderr).toContain("kind=worktree-update-refused")
+      expect(git(checkout, "rev-parse", "HEAD")).toBe(head)
+      expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# a draft nobody committed\n")
+    })
+
     test("exit 2 on malformed or non-positive --timeout", async () => {
       const { checkout } = remoteFixture()
       const resAlpha = await runCli(["project", checkout, "--timeout", "abc"])
