@@ -339,8 +339,9 @@ export function createShellRuntime(options: ShellBackendOptions = {}): {
           trees,
           baseEnv,
         )
-        if (attempt !== undefined && tree !== undefined)
+        if (attempt !== undefined && tree !== undefined) {
           candidateTrees.set(attempt, { gitdir, input: buildInput, tree })
+        }
         return oid
       }
       const runtime = shellRuntime.getStore()
