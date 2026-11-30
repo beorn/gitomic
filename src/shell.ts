@@ -1382,8 +1382,9 @@ function sameTreeInputs(left: CommitInput, right: CommitInput): boolean {
     if (!right.changes.has(path)) return false
     const other = right.changes.get(path)
     if (value === other) continue
-    if (!(value instanceof Uint8Array && other instanceof Uint8Array && Buffer.compare(value, other) === 0))
+    if (!(value instanceof Uint8Array && other instanceof Uint8Array && Buffer.compare(value, other) === 0)) {
       return false
+    }
   }
   return true
 }
