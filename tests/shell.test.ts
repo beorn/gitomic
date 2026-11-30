@@ -670,6 +670,39 @@ describe("shell backend failure boundaries", { concurrent: false }, () => {
     }
   })
 
+  // @failure The production reuse claim and a tree build's child count cannot be read from a live daemon: the
+  // counter is absent from the write's report, or it counts something other than the write's own git children.
+  // @level l1
+  // @consumer km daemon write telemetry (39597)
+  test("reports each write's git children and whether its candidate tree was reused", async () => {
+    const fixture = await createBareRepo()
+    try {
+      const reports: gitomic.WriteCommitStats[] = []
+      const backend = createShellBackend({ onWriteCommit: (stats) => reports.push(stats) })
+      const store = await open({ repo: fixture.repo, ref: "main", backend })
+      await store.transact(async (map) => map.set("docs/a.md", "original\n"), "Seed the tree")
+      expect(reports).toHaveLength(1)
+      const seed = reports[0]!
+      expect(seed.reuse).toBe(false)
+      expect(seed.children).toBeGreaterThan(1)
+
+      reports.length = 0
+      await store.transact(async (map) => map.set("docs/b.md", "derived\n"), "Land the proposed tree", {
+        candidate: async (context) => {
+          await context.materialize()
+          return { report: [] }
+        },
+      })
+      expect(reports).toHaveLength(2)
+      expect(reports[0]!.reuse).toBe(false)
+      expect(reports[1]).toMatchObject({ reuse: true })
+      expect(reports[1]!.children).toBeGreaterThan(0)
+      expect(reports[1]!.children).toBeLessThan(reports[0]!.children)
+    } finally {
+      await fixture.cleanup()
+    }
+  })
+
   test.runIf(supportsObjectFormat)("supports SHA-256 object ids in the shell backend", async () => {
     const fixture = await createBareRepo({ objectFormat: "sha256" })
     try {

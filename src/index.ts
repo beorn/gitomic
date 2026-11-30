@@ -150,6 +150,7 @@ export {
   type GitResult,
   type RunGitOptions,
   type ShellBackendOptions,
+  type WriteCommitStats,
 } from "./shell.ts"
 export {
   keptRepositoryName,

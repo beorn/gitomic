@@ -150,7 +150,22 @@ export type ShellBackendOptions = {
    * have no backend and stay standalone.
    */
   lifetime?: "standalone" | "inherit"
+  /**
+   * Report what one `writeCommit` cost in Git child processes, and whether its candidate tree was reused instead of
+   * rebuilt (39597). Called once per `writeCommit` call, after it settles, on success and failure alike; a throw from
+   * the callback propagates through the write it observed, so the callback must not throw.
+   */
+  onWriteCommit?: (stats: WriteCommitStats) => void
 }
+
+/** What one `writeCommit` spawned, as {@link ShellBackendOptions.onWriteCommit} reports it. */
+export type WriteCommitStats = Readonly<{
+  /** Git child processes the write spawned: the parent-tree read, blob hashes, each directory's `ls-tree` and
+   * `mktree`, the commit write and the ref-directory resolution. Zero for a reused tree with no reads. */
+  children: number
+  /** True when the candidate tree a previous call built was reused byte-for-byte instead of rebuilt (38805). */
+  reuse: boolean
+}>
 
 /** The default limit for one fetch or push to a remote. */
 export const DEFAULT_REMOTE_TIMEOUT_MS = 20_000
@@ -167,6 +182,12 @@ const shellRuntime = new AsyncLocalStorage<{
   lifetime: Lifetime
   localTimeoutMs: number | undefined
   absoluteDeadlineMs: number | undefined
+  /**
+   * 39597 (@cto 2026-11-30): spawns under the enclosing `writeCommit`, so one counter proves the candidate-tree reuse
+   * is taken in production and sizes what a tree build still costs. Set only while that call runs; every other
+   * operation leaves it undefined and pays nothing.
+   */
+  census?: { children: number }
 }>()
 const selectedGit = (): string => shellRuntime.getStore()?.executable ?? "git"
 
@@ -285,34 +306,52 @@ export function createShellRuntime(options: ShellBackendOptions = {}): {
     // tests/concurrency.test.ts). To close the hole rather than accept it, a
     // reachability ref belongs here — and the README claim must change with it.
     writeCommit: async (repo, input) => {
-      const gitdir = await resolveGitDir(repo)
-      const attempt = candidateTreeAttempts.get(input)
-      const previous = attempt === undefined ? undefined : candidateTrees.get(attempt)
-      const buildInput: CommitInput =
-        attempt === undefined
-          ? input
-          : {
-              ...input,
-              changes: new Map(
-                [...input.changes].map(([path, value]) => [
-                  path,
-                  value instanceof Uint8Array ? Uint8Array.from(value) : value,
-                ]),
-              ),
-              ...(input.modeSources === undefined ? {} : { modeSources: new Map(input.modeSources) }),
-            }
-      const reuse =
-        previous?.gitdir === gitdir && sameTreeInputs(previous.input, buildInput) ? previous.tree : undefined
-      const { oid, trees, tree } = await writeCommit(gitdir, buildInput, baseEnv, signing, reuse)
-      await syncCommitDirectories(
-        gitdir,
-        oid,
-        buildInput.changes.size === 0 ? undefined : commitParents(buildInput),
-        trees,
-        baseEnv,
-      )
-      if (attempt !== undefined && tree !== undefined) candidateTrees.set(attempt, { gitdir, input: buildInput, tree })
-      return oid
+      // 39597 (@cto 2026-11-30): the write's own git-child census, reported once per call through
+      // `onWriteCommit`. It is the production proof that the candidate-tree reuse below is taken, and the number
+      // that sizes what a tree build still costs, so the next design starts from a measurement.
+      const census = options.onWriteCommit === undefined ? undefined : { children: 0 }
+      let reused = false
+      const write = async (): Promise<Oid> => {
+        const gitdir = await resolveGitDir(repo)
+        const attempt = candidateTreeAttempts.get(input)
+        const previous = attempt === undefined ? undefined : candidateTrees.get(attempt)
+        const buildInput: CommitInput =
+          attempt === undefined
+            ? input
+            : {
+                ...input,
+                changes: new Map(
+                  [...input.changes].map(([path, value]) => [
+                    path,
+                    value instanceof Uint8Array ? Uint8Array.from(value) : value,
+                  ]),
+                ),
+                ...(input.modeSources === undefined ? {} : { modeSources: new Map(input.modeSources) }),
+              }
+        const reuse =
+          previous?.gitdir === gitdir && sameTreeInputs(previous.input, buildInput) ? previous.tree : undefined
+        reused = reuse !== undefined
+        const { oid, trees, tree } = await writeCommit(gitdir, buildInput, baseEnv, signing, reuse)
+        await syncCommitDirectories(
+          gitdir,
+          oid,
+          buildInput.changes.size === 0 ? undefined : commitParents(buildInput),
+          trees,
+          baseEnv,
+        )
+        if (attempt !== undefined && tree !== undefined)
+          candidateTrees.set(attempt, { gitdir, input: buildInput, tree })
+        return oid
+      }
+      const runtime = shellRuntime.getStore()
+      try {
+        return await (census === undefined || runtime === undefined
+          ? write()
+          : shellRuntime.run({ ...runtime, census }, write))
+      } finally {
+        // A refused or failed write still spawned its children; the count is what it cost either way.
+        if (census !== undefined) options.onWriteCommit?.({ children: census.children, reuse: reused })
+      }
     },
     compareAndSwap: async (repo, ref, next, expected) => {
       const gitdir = await resolveGitDir(repo)
@@ -632,6 +671,8 @@ async function run(command: string, args: readonly string[], options: GitOptions
       bounded,
       runtime?.sigterm ?? "forward",
     )
+    const census = runtime?.census
+    if (census !== undefined) child.once("spawn", () => (census.children += 1))
     const stdout: Buffer[] = []
     const stderr: Buffer[] = []
     let settled = false
