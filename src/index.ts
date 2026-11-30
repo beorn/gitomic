@@ -41,7 +41,7 @@ import {
   TreePathCollision,
 } from "./errors.ts"
 export { TransactionMadeNoProgress } from "./errors.ts"
-import { cloneIdent, GITOMIC_IDENT, validateOid } from "./git-object.ts"
+import { candidateTreeAttempts, cloneIdent, GITOMIC_IDENT, validateOid } from "./git-object.ts"
 import { assertTreeShape, isPublicPath, normalizePath, normalizePrefix } from "./path.ts"
 export { assertRegularBlob, invalidTreePathReason } from "./path.ts"
 import { assertExposed, createSnapshotBase, readLazyBase, type LazyBase } from "./lazy-base.ts"
@@ -51,6 +51,7 @@ import type {
   BlobValue,
   Change,
   Clock,
+  CommitInput,
   CommitMeta,
   RefUpdate,
   Committed,
@@ -817,9 +818,10 @@ async function transactSequenceBody<R>(
             if (prefetch !== undefined) await base.prefetch(prefetch)
             const { map, changes, modeSources } = makeOverlay(base)
             await update(map, stepBase, { tips })
+            let treeAttempt: object | undefined
             const commitInput = (effective: ReadonlyMap<string, BlobValue | undefined>, commitMessage: string) => {
               assertNextTree(base, effective)
-              return {
+              const input: CommitInput = {
                 parent: stepBase,
                 ...(keeps === undefined ? {} : { parents: [stepBase, ...keeps], allowEmpty: true }),
                 time: context.clock(),
@@ -833,6 +835,8 @@ async function transactSequenceBody<R>(
                 author: author ?? context.committer,
                 committer: context.committer,
               }
+              if (treeAttempt !== undefined) candidateTreeAttempts.set(input, treeAttempt)
+              return input
             }
             let report: readonly string[] | undefined
             if (candidate !== undefined) {
@@ -842,13 +846,15 @@ async function transactSequenceBody<R>(
                 changed,
                 map,
                 readBase: (path) => base.get(path),
-                materialize: async () =>
-                  backendOid(
+                materialize: async () => {
+                  treeAttempt ??= {}
+                  return backendOid(
                     await context.backend.writeCommit(
                       context.repo,
                       commitInput(removeNoopChanges(base, changes), `gitomic candidate for: ${message.trim()}`),
                     ),
-                  ),
+                  )
+                },
               })
               if (verdict?.refuse !== undefined && verdict.refuse.length > 0) {
                 throw new CandidateRefused([...verdict.refuse], stepBase)

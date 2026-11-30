@@ -30,6 +30,7 @@ import { journalLeaseRejection, type LeaseRejectionUpdate } from "./lease-journa
 import { rejectLegacyProvenance, validateRefNames } from "./options.ts"
 import {
   assertRefUpdates,
+  candidateTreeAttempts,
   commitIdents,
   commitMeta,
   commitParents,
@@ -207,6 +208,7 @@ export function createShellRuntime(options: ShellBackendOptions = {}): {
   const refStorages = new Map<string, Promise<"files" | "native">>()
   const objectFormats = new Map<string, Promise<"sha1" | "sha256">>()
   const genesisByGitDir = new Map<string, Promise<Oid>>()
+  const candidateTrees = new WeakMap<object, { gitdir: string; input: CommitInput; tree: CommitTree }>()
   const refStorage = async (repo: string): Promise<"files" | "native"> =>
     resolveRefStorage(await resolveGitDir(repo), refStorages, baseEnv)
   const syncRefs = async (repo: string, updates: readonly RefUpdate[]): Promise<void> => {
@@ -284,14 +286,32 @@ export function createShellRuntime(options: ShellBackendOptions = {}): {
     // reachability ref belongs here — and the README claim must change with it.
     writeCommit: async (repo, input) => {
       const gitdir = await resolveGitDir(repo)
-      const { oid, trees } = await writeCommit(gitdir, input, baseEnv, signing)
+      const attempt = candidateTreeAttempts.get(input)
+      const previous = attempt === undefined ? undefined : candidateTrees.get(attempt)
+      const buildInput: CommitInput =
+        attempt === undefined
+          ? input
+          : {
+              ...input,
+              changes: new Map(
+                [...input.changes].map(([path, value]) => [
+                  path,
+                  value instanceof Uint8Array ? Uint8Array.from(value) : value,
+                ]),
+              ),
+              ...(input.modeSources === undefined ? {} : { modeSources: new Map(input.modeSources) }),
+            }
+      const reuse =
+        previous?.gitdir === gitdir && sameTreeInputs(previous.input, buildInput) ? previous.tree : undefined
+      const { oid, trees, tree } = await writeCommit(gitdir, buildInput, baseEnv, signing, reuse)
       await syncCommitDirectories(
         gitdir,
         oid,
-        input.changes.size === 0 ? undefined : commitParents(input),
+        buildInput.changes.size === 0 ? undefined : commitParents(buildInput),
         trees,
         baseEnv,
       )
+      if (attempt !== undefined && tree !== undefined) candidateTrees.set(attempt, { gitdir, input: buildInput, tree })
       return oid
     },
     compareAndSwap: async (repo, ref, next, expected) => {
@@ -1350,43 +1370,52 @@ export async function readRawCommits(
   return result
 }
 
+type CommitTree = { root: Oid; parentTime: number }
+
+function sameTreeInputs(left: CommitInput, right: CommitInput): boolean {
+  if (left.parent !== right.parent || left.changes.size !== right.changes.size) return false
+  if ((left.modeSources?.size ?? 0) !== (right.modeSources?.size ?? 0)) return false
+  for (const [path, source] of left.modeSources ?? []) {
+    if (source !== right.modeSources?.get(path)) return false
+  }
+  for (const [path, value] of left.changes) {
+    if (!right.changes.has(path)) return false
+    const other = right.changes.get(path)
+    if (value === other) continue
+    if (!(value instanceof Uint8Array && other instanceof Uint8Array && Buffer.compare(value, other) === 0))
+      return false
+  }
+  return true
+}
+
 async function writeCommit(
   repo: string,
   input: CommitInput,
   baseEnv?: NodeJS.ProcessEnv,
   signing?: { timeoutMs: number },
-): Promise<{ oid: Oid; trees: readonly Oid[] }> {
+  reuse?: CommitTree,
+): Promise<{ oid: Oid; trees: readonly Oid[]; tree?: CommitTree }> {
   rejectLegacyProvenance(input)
   for (const path of input.changes.keys()) assertTreePath(path)
   const parents = commitParents(input)
   const idents = commitIdents(input)
   const message = formatCommitMessage(input.writer, input.instance, input.message, input.seq, input.trailers)
+  const writeObject = (root: Oid, parentTime: number) =>
+    commitTree(repo, root, parents, parentTime, input.time, message, idents, baseEnv, signing)
+  // The candidate's successful write already synced its new tree files.
+  // The new commit still passes through the normal object directory follow-up.
+  if (reuse !== undefined) return { oid: await writeObject(reuse.root, reuse.parentTime), trees: [] }
+
+  const [parentTree, parentTime] = text(
+    await git(repo, ["show", "-s", "--format=%T%x00%ct", input.parent], { baseEnv }),
+  ).split("\0")
+  const parentRoot = validateOid(parentTree, "invalid parent tree id")
   // An unchanged tree needs no index: reuse the first parent's tree. This is
   // the event path (two processes: read the parent, write the commit), and it
   // lands the same object the index path would have built.
   if (input.changes.size === 0) {
-    const [tree, parentTime] = text(
-      await git(repo, ["show", "-s", "--format=%T%x00%ct", input.parent], { baseEnv }),
-    ).split("\0")
-    return {
-      oid: await commitTree(
-        repo,
-        validateOid(tree, "invalid parent tree id"),
-        parents,
-        Number(parentTime),
-        input.time,
-        message,
-        idents,
-        baseEnv,
-        signing,
-      ),
-      // An unchanged tree writes no tree object of its own.
-      trees: [],
-    }
+    return { oid: await writeObject(parentRoot, Number(parentTime)), trees: [] }
   }
-  const [parentTree, parentTime] = text(
-    await git(repo, ["show", "-s", "--format=%T%x00%ct", input.parent], { baseEnv }),
-  ).split("\0")
   const blobDir = await mkdtemp(join(tmpdir(), "gitomic-blobs-"))
   try {
     const changes = [...input.changes]
@@ -1413,28 +1442,13 @@ async function writeCommit(
     if (blobs.length !== blobFiles.length) {
       throw new Error(`git hash-object returned ${blobs.length} blob ids for ${blobFiles.length} inputs`)
     }
-    const built = await buildTree(
-      repo,
-      validateOid(parentTree, "invalid parent tree id"),
-      input,
-      changes,
-      blobs,
-      baseEnv,
-    )
+    const built = await buildTree(repo, parentRoot, input, changes, blobs, baseEnv)
+    const tree = { root: built.root, parentTime: Number(parentTime) }
     return {
-      oid: await commitTree(
-        repo,
-        built.root,
-        parents,
-        Number(parentTime),
-        input.time,
-        message,
-        idents,
-        baseEnv,
-        signing,
-      ),
+      oid: await writeObject(tree.root, tree.parentTime),
       // `mktree` writes these without syncing them, so the backend syncs exactly these files before a ref adopts them.
       trees: built.written,
+      tree,
     }
   } finally {
     await rm(blobDir, { recursive: true, force: true })

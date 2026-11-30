@@ -20,6 +20,10 @@ export const GITOMIC_IDENT: Ident = Object.freeze({ name: GITOMIC_NAME, email: G
 export const INITIAL_TIMESTAMP = 946_684_800
 export const TRANSACTION_SEARCH_LIMIT = 1_024
 
+// The Store marks commit inputs from the same materialized candidate attempt.
+// Backends that only implement the public contract do not need this hint.
+export const candidateTreeAttempts = new WeakMap<CommitInput, object>()
+
 /**
  * The time a commit is written with: the store's clock reading for this attempt, never earlier than the
  * parent's time plus one, so dates track the clock and a chain never runs backwards (25486). A parent time git

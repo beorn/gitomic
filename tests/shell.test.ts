@@ -632,6 +632,44 @@ describe("shell backend failure boundaries", { concurrent: false }, () => {
     }
   })
 
+  test.each([
+    { edit: "unchanged", treeBuilds: 2 },
+    { edit: "materialized again", treeBuilds: 4 },
+    { edit: "after materialization", treeBuilds: 4 },
+  ])("lands the effective candidate tree without rebuilding it when $edit", async ({ edit, treeBuilds }) => {
+    const fixture = await createBareRepo()
+    try {
+      const trace = join(fixture.repo, "candidate-tree-trace.jsonl")
+      const backend = createShellBackend({ baseEnv: { ...process.env, GIT_TRACE2_EVENT: trace } })
+      const store = await open({ repo: fixture.repo, ref: "main", backend })
+      let candidate: string | undefined
+      const landed = await store.transact(async (map) => map.set("docs/a.md", "original\n"), "Land the proposed tree", {
+        candidate: async (context) => {
+          candidate = await context.materialize()
+          if (edit !== "unchanged") context.map.set("docs/a.md", "derived\n")
+          if (edit === "materialized again") candidate = await context.materialize()
+          return { report: [] }
+        },
+      })
+      expect(candidate).toBeDefined()
+      expect(landed.oid).not.toBe(candidate)
+      expect(await store.at(landed.oid).get("docs/a.md")).toBe(edit === "unchanged" ? "original\n" : "derived\n")
+      const tree = (oid: string) => git(fixture.repo, "show", "-s", "--format=%T", oid)
+      if (edit === "after materialization") expect(await tree(landed.oid)).not.toBe(await tree(candidate!))
+      else expect(await tree(landed.oid)).toBe(await tree(candidate!))
+
+      const events = (await readFile(trace, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as TraceEvent)
+      expect(events.filter((event) => event.event === "start" && event.argv?.includes("mktree"))).toHaveLength(
+        treeBuilds,
+      )
+    } finally {
+      await fixture.cleanup()
+    }
+  })
+
   test.runIf(supportsObjectFormat)("supports SHA-256 object ids in the shell backend", async () => {
     const fixture = await createBareRepo({ objectFormat: "sha256" })
     try {
