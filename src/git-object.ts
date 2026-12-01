@@ -444,6 +444,11 @@ export function leaseConflict(lost: readonly LostLease[]): Conflict {
     // A ref that sits at another value is a lease no identical retry can win; a held lock is released by its holder,
     // so the same retry can. Only the first is a definite stale lease.
     stale: lost.some(({ observed }) => observed !== "locked"),
+    observed: new Map(
+      lost
+        .filter(({ observed }) => observed !== "locked")
+        .map(({ ref, observed }) => [ref, observed === "absent" ? null : (observed as Oid)] as const),
+    ),
   })
 }
 

@@ -46,10 +46,37 @@ export type CasLoop<H extends Oid | null, R> = {
   findTransaction(winner: H, base: Oid, instance: string, seq: number): Promise<Oid | undefined>
   /** `retries` is how many contended publishes this transaction has lost so far. */
   attempt(tip: H, retries: number): Promise<Attempt<R>>
+  /**
+   * The current value of each named beside ref where the publish lands (null: absent). Read only after a stale
+   * round, so a beside lease that can never be won is refused by name instead of replayed for the whole budget.
+   */
+  readBeside?(refs: readonly string[]): Promise<ReadonlyMap<string, Oid | null>>
+}
+
+/** A beside lease the previous stale round lost: the ref sits at `actual`, never at the leased `expect`. */
+type StaleBesideLease = { readonly ref: string; readonly expect: Oid | null; readonly actual: Oid | null }
+
+/** Whether a ref at `actual` satisfies a lease that expects `expect`; a zero id or null lease expects absence. */
+function leaseHolds(expect: Oid | null | undefined, actual: Oid | null): boolean {
+  const absent = expect === null || expect === undefined || /^0+$/u.test(expect)
+  return absent ? actual === null : actual === expect
+}
+
+function sameLease(a: Oid | null | undefined, b: Oid | null | undefined): boolean {
+  const norm = (value: Oid | null | undefined) =>
+    value === null || value === undefined || /^0+$/u.test(value) ? null : value
+  return norm(a) === norm(b)
 }
 
 /** What one publish did: landed, or lost its lease, and whether the loss is a definite stale lease. */
-export type PublishAnswer = { readonly landed: true } | { readonly landed: false; readonly stale: boolean }
+export type PublishAnswer =
+  | { readonly landed: true }
+  | {
+      readonly landed: false
+      readonly stale: boolean
+      /** Where each lost lease's ref sat, when the backend's refusal said (null: absent); unlisted refs held. */
+      readonly observed?: ReadonlyMap<string, Oid | null>
+    }
 
 export async function runCasLoop<H extends Oid | null, R>(loop: CasLoop<H, R>): Promise<R> {
   let retries = 0
@@ -69,6 +96,8 @@ export async function runCasLoop<H extends Oid | null, R>(loop: CasLoop<H, R>): 
   let lastRound:
     | { readonly tip: H; readonly candidate: Oid; readonly beside: string; readonly stale: boolean }
     | undefined
+  /** Beside leases the last stale round read as unwinnable: each ref sits somewhere its lease does not expect. */
+  let staleBeside: readonly StaleBesideLease[] = []
   while (true) {
     const tip = refreshedWinner === undefined ? await loop.refresh("initial") : refreshedWinner.tip
     refreshedWinner = undefined
@@ -77,6 +106,22 @@ export async function runCasLoop<H extends Oid | null, R>(loop: CasLoop<H, R>): 
     const besideSignature = (attempt.beside ?? [])
       .map(({ ref, expect, oid }) => `${ref}:${expect ?? "absent"}:${oid ?? "delete"}`)
       .join("|")
+    // A beside lease the last stale round read as unwinnable, leased again unchanged, can never win whatever commit
+    // rides on it (the candidate changes with the clock). Re-read the ref so one that came back is not refused; a
+    // lease the attempt refreshed is a new publish and goes ahead (hh 39387).
+    if (staleBeside.length > 0 && loop.readBeside !== undefined) {
+      for (const lost of staleBeside) {
+        const again = (attempt.beside ?? []).find((lease) => lease.ref === lost.ref)
+        if (again === undefined || !sameLease(again.expect, lost.expect)) continue
+        const actual = (await loop.readBeside([lost.ref])).get(lost.ref) ?? null
+        if (!leaseHolds(lost.expect, actual)) {
+          throw new TransactionMadeNoProgress(loop.label, tip, attempt.next, retries, {
+            lease: { ref: lost.ref, expect: lost.expect, actual },
+          })
+        }
+      }
+    }
+    staleBeside = []
     // A stale lease on the same publish can never win, so replaying it would spend the budget proving that. A held
     // lock is different: its holder releases it, and the same publish then succeeds.
     if (
@@ -91,10 +136,12 @@ export async function runCasLoop<H extends Oid | null, R>(loop: CasLoop<H, R>): 
 
     let publicationFailure: { cause: unknown } | undefined
     let stale = false
+    let observed: ReadonlyMap<string, Oid | null> | undefined
     try {
       const published = await loop.publish(attempt.next, tip, attempt.beside ?? [])
       if (published.landed) return attempt.landed(attempt.next, retries)
       stale = published.stale
+      observed = published.observed
     } catch (cause) {
       // A Conflict is the tool naming a definite rejection: nothing landed, so
       // there is no unknown outcome to resolve and nothing to retry.
@@ -102,6 +149,20 @@ export async function runCasLoop<H extends Oid | null, R>(loop: CasLoop<H, R>): 
       publicationFailure = { cause }
     }
 
+    // Which beside leases this stale round lost, and where their refs sit: the backend's own refusal says so when it
+    // can (no extra read); otherwise one read of the beside refs. A ref the refusal does not list held its lease.
+    if (publicationFailure === undefined && stale && (attempt.beside ?? []).length > 0) {
+      const beside = attempt.beside ?? []
+      const actual =
+        observed ?? (loop.readBeside === undefined ? undefined : await loop.readBeside(beside.map(({ ref }) => ref)))
+      staleBeside =
+        actual === undefined
+          ? []
+          : beside
+              .filter(({ ref }) => actual.has(ref))
+              .map(({ ref, expect }) => ({ ref, expect: expect ?? null, actual: actual.get(ref) ?? null }))
+              .filter(({ expect, actual: at }) => !leaseHolds(expect, at))
+    }
     if (publicationFailure === undefined) retries += 1
     // A false publish is usually contention; false or throw can also mean an
     // acknowledgement was lost after landing. Look for this exact receipt before

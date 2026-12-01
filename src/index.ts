@@ -471,7 +471,12 @@ type StoreContext = {
     next: Oid,
     expected: Oid,
     beside: readonly RefUpdate[],
-  ): Promise<{ readonly landed: true; readonly kept?: KeptCopy } | { readonly landed: false; readonly stale: boolean }>
+  ): Promise<
+    | { readonly landed: true; readonly kept?: KeptCopy }
+    | { readonly landed: false; readonly stale: boolean; readonly observed?: ReadonlyMap<string, Oid | null> }
+  >
+  /** Each ref's value where a publish lands (the remote, on a remote store; null: absent); absent without listRefs. */
+  readRefs?(refs: readonly string[]): Promise<ReadonlyMap<string, Oid | null>>
   nextSeq(): number
 }
 /** Validate `TransactOptions.fetch` at the call: full names, not the store's ref, no repeats, a backend that can read them. */
@@ -602,7 +607,8 @@ async function prepareStore(options: OpenOptions): Promise<StoreContext> {
     next: Oid,
     expected: Oid,
   ) => Promise<
-    { readonly landed: true; readonly kept?: KeptCopy } | { readonly landed: false; readonly stale: boolean }
+    | { readonly landed: true; readonly kept?: KeptCopy }
+    | { readonly landed: false; readonly stale: boolean; readonly observed?: ReadonlyMap<string, Oid | null> }
   >
   if (remote === undefined) {
     refresh = readLocal
@@ -667,7 +673,8 @@ async function prepareStore(options: OpenOptions): Promise<StoreContext> {
     expected: Oid,
     beside: readonly RefUpdate[],
   ): Promise<
-    { readonly landed: true; readonly kept?: KeptCopy } | { readonly landed: false; readonly stale: boolean }
+    | { readonly landed: true; readonly kept?: KeptCopy }
+    | { readonly landed: false; readonly stale: boolean; readonly observed?: ReadonlyMap<string, Oid | null> }
   > => {
     if (beside.length === 0) return swap(next, expected)
     const multi = backend.publish
@@ -684,12 +691,31 @@ async function prepareStore(options: OpenOptions): Promise<StoreContext> {
       }
       return { landed: true }
     } catch (error) {
-      if (error instanceof Conflict) return { landed: false, stale: error.stale }
+      if (error instanceof Conflict) {
+        return { landed: false, stale: error.stale, ...(error.observed.size === 0 ? {} : { observed: error.observed }) }
+      }
       throw error
     }
   }
+  // Where a publish lands is where a lost beside lease is read back: the remote's own refs on a remote store.
+  const listRefs = backend.listRefs?.bind(backend)
+  const readRefs =
+    listRefs === undefined
+      ? undefined
+      : async (refs: readonly string[]): Promise<ReadonlyMap<string, Oid | null>> => {
+          const values = new Map<string, Oid | null>()
+          if (remote === undefined) {
+            const listed = await listRefs(repo, refs)
+            for (const name of refs) values.set(name, listed.get(name) ?? null)
+          } else {
+            // A remote listing selects by prefix; only the exact name answers for it.
+            for (const name of refs) values.set(name, (await listRefs(repo, name, remote)).get(name) ?? null)
+          }
+          return values
+        }
   await refresh("initial")
   return {
+    ...(readRefs === undefined ? {} : { readRefs }),
     repo,
     ref,
     writer,
@@ -773,6 +799,7 @@ async function transactSequenceBody<R>(
     },
     findTransaction: async (winner, base, instance, seq) =>
       context.backend.findTransaction(context.repo, winner, base, instance, seq),
+    ...(context.readRefs === undefined ? {} : { readBeside: context.readRefs }),
     attempt: async (parent, retries) => {
       let current = parent
       let position = 0

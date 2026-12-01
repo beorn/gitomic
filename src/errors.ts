@@ -26,11 +26,21 @@ export class Conflict extends Error {
    * (false). A stale lease cannot be won by publishing the same expectation again.
    */
   readonly stale: boolean
+  /** Where each lost lease's ref actually sat when the publish was refused (null: absent); held locks are not listed. */
+  readonly observed: ReadonlyMap<string, Oid | null>
 
-  constructor(message?: string, options?: ErrorOptions & { refs?: readonly string[]; stale?: boolean }) {
+  constructor(
+    message?: string,
+    options?: ErrorOptions & {
+      refs?: readonly string[]
+      stale?: boolean
+      observed?: ReadonlyMap<string, Oid | null>
+    },
+  ) {
     super(message, options)
     this.refs = options?.refs ?? []
     this.stale = options?.stale ?? false
+    this.observed = options?.observed ?? new Map()
   }
 }
 
@@ -74,12 +84,29 @@ export class TransactionMadeNoProgress extends Error {
   /** Stable machine key; the same string across every backend and release. */
   readonly code = "transaction-made-no-progress" as const
 
-  constructor(label: string, tip: Oid | null, candidate: Oid, retries: number, options?: ErrorOptions) {
+  /** The beside lease that can never be won, when that is why: the ref sits at `actual`, never at `expect`. */
+  readonly lease: { readonly ref: string; readonly expect: Oid | null; readonly actual: Oid | null } | undefined
+
+  constructor(
+    label: string,
+    tip: Oid | null,
+    candidate: Oid,
+    retries: number,
+    options?: ErrorOptions & {
+      readonly lease?: { readonly ref: string; readonly expect: Oid | null; readonly actual: Oid | null }
+    },
+  ) {
+    const short = (oid: Oid | null) => (oid === null || /^0+$/u.test(oid) ? "absent" : oid.slice(0, 8))
+    const lease = options?.lease
     super(
-      `transaction to ${label} made no progress: round ${retries + 1} would republish ${candidate} onto ${tip ?? "an absent ref"} again, ` +
-        `where the previous round lost its lease and the tip did not move; nothing landed, and the same plan cannot succeed`,
+      lease === undefined
+        ? `transaction to ${label} made no progress: round ${retries + 1} would republish ${candidate} onto ${tip ?? "an absent ref"} again, ` +
+            `where the previous round lost its lease and the tip did not move; nothing landed, and the same plan cannot succeed`
+        : `transaction to ${label} made no progress: lease on ${lease.ref} expects ${short(lease.expect)} but the ref is at ` +
+            `${short(lease.actual)}; the caller's lease is stale, nothing landed, and round ${retries + 1} would lease it the same way`,
       options,
     )
+    this.lease = lease
     this.label = label
     this.tip = tip
     this.candidate = candidate
