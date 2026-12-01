@@ -5,6 +5,7 @@ import fs from "node:fs"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, isAbsolute, join, resolve } from "node:path"
+import { setImmediate } from "node:timers"
 
 import { fullJitter, type RandomUnit } from "@bearly/pacing"
 
@@ -1945,12 +1946,30 @@ async function readHistory(
     // This call consumes complete output; buffering avoids one pipe delivery per commit.
     { baseEnv, input: revisions, env: { GIT_FLUSH: "0" } },
   )
+  return await decodeHistoryOutput(output)
+}
+
+/** Fields decoded between cooperative yields (#38805); one slice is a few hundred microseconds of work. */
+const HISTORY_DECODE_SLICE = 2048
+
+/**
+ * Decode one buffered `git rev-list` history read (#38805, @cto 25a35b23 attribution). The child process is
+ * awaited, but this decode is CPU work on the reading thread: on the live state repo one 207k-commit chain held
+ * the event loop for 662 ms in a single block, and a socket reader that never gets the loop back answers a ping
+ * seconds late. Decoding in slices hands the loop back between them, so one long history costs the same wall time
+ * and never holds a read for longer than a slice. Order, identity and refusals are unchanged: the same bytes are
+ * decoded in the same order, so `readHistory` returns exactly the records it did unbranched.
+ *
+ * @internal exported for the decode's own conformance test; not part of a public surface.
+ */
+export async function decodeHistoryOutput(output: Uint8Array): Promise<CommitMeta[]> {
   // Decode each field into its own string so small identities cannot retain the whole history batch.
   const fields: string[] = []
   let fieldStart = 0
   for (let fieldEnd = output.indexOf(0); fieldEnd !== -1; fieldEnd = output.indexOf(0, fieldStart)) {
     fields.push(decodeUtf8(output.subarray(fieldStart, fieldEnd), "git rev-list history"))
     fieldStart = fieldEnd + 1
+    if (fields.length % HISTORY_DECODE_SLICE === 0) await yieldToLoop()
   }
   fields.push(decodeUtf8(output.subarray(fieldStart), "git rev-list history"))
   const trailing = fields.pop()
@@ -1966,8 +1985,14 @@ async function readHistory(
     const author = { name: fields[index + 3] ?? "", email: fields[index + 4] ?? "" }
     const committer = { name: fields[index + 5] ?? "", email: fields[index + 6] ?? "" }
     commits.push(commitMeta(oid, parents, timestamp, fields[index + 7] ?? "", { author, committer }))
+    if (commits.length % HISTORY_DECODE_SLICE === 0) await yieldToLoop()
   }
   return commits
+}
+
+/** One macrotask boundary, so timers, sockets and other reads run between decode slices. */
+function yieldToLoop(): Promise<void> {
+  return new Promise<void>((resolve) => setImmediate(resolve))
 }
 
 /** The first-parent chain's length from `tip`, `tip` included, in one `git rev-list --count` (#33840). */
