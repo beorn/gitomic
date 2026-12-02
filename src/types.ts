@@ -345,10 +345,10 @@ export type GitomicBackend = {
   findTransaction(repo: string, head: Oid, base: Oid, instance: string, seq: number): Promise<Oid | undefined>
   /**
    * Whether `ancestor` is reachable from `descendant` through ANY parent; a commit is its own ancestor.
-   * `transact`'s `keeps` needs it to refuse a commit the base already contains. A store on a backend
-   * without it refuses a non-empty `keeps` at the call.
+   * Required of every backend (#40061): a caller that needs an ancestry answer must never carry a second,
+   * weaker route for backends that omit it, so `transact`'s `keeps` and the recut pairing read the same one.
    */
-  isAncestor?(repo: string, ancestor: Oid, descendant: Oid): Promise<boolean>
+  isAncestor(repo: string, ancestor: Oid, descendant: Oid): Promise<boolean>
   /**
    * Fetch and return the remote tip without moving the selected application ref.
    * Object downloads and private temporary fetch refs are allowed. Readers rely
@@ -374,7 +374,7 @@ export type GitomicBackend = {
    * return its oid. It is byte-identical on every backend.
    */
   writeGenesis?(repo: string): Promise<Oid>
-  readHistory?(
+  readHistory(
     repo: string,
     tips: readonly Oid[],
     options?: {

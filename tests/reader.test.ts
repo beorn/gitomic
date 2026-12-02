@@ -10,7 +10,7 @@ import { describe, expect, test, vi } from "vitest"
 import { createShellBackend, open, openReader } from "../src/index.js"
 import type { GitomicBackend } from "../src/index.js"
 import { isPublicPath } from "../src/path.js"
-import { createBareRepo, git, gitWithInput, perCommitReads } from "./helpers/git.js"
+import { createBareRepo, git, gitWithInput } from "./helpers/git.js"
 import { createMemBackend } from "../src/mem.js"
 
 describe("read-only reader", () => {
@@ -45,67 +45,6 @@ describe("read-only reader", () => {
       { path: "notes/two.md", from: null, to: await writer.at(second.oid).oid("notes/two.md") },
     ])
     expect(mutations).toBe(0)
-  })
-
-  test("pins one log start, defaults to fifty and reads only the requested first-parent range", async () => {
-    const mem = createMemBackend()
-    const repo = "reader-history"
-    const writer = await open({ repo, ref: "main", backend: mem })
-    const initial = await writer.head()
-    const commits: string[] = []
-    for (let index = 0; index < 55; index += 1) {
-      commits.push((await writer.transact(async (map) => map.set("count", `${index}`), `write ${index}`)).oid)
-    }
-    let heads = 0
-    const reads: string[] = []
-    let advance = true
-    // No readHistory: this pins the per-commit fallback a third-party backend gets.
-    // The batched path is pinned by the next test.
-    const backend: GitomicBackend = {
-      ...perCommitReads(mem),
-      head: async (name, ref) => {
-        heads += 1
-        return mem.head(name, ref)
-      },
-      readCommit: async (name, oid) => {
-        reads.push(oid)
-        if (advance) {
-          advance = false
-          await writer.transact(async (map) => map.set("late", "not in pinned history"), "advance during log")
-        }
-        return mem.readCommit(name, oid)
-      },
-    }
-    const reader = await openReader({ repo, backend })
-    heads = 0
-
-    const recent = await reader.log()
-    expect(recent.map(({ oid }) => oid)).toEqual(commits.slice(-50).reverse())
-    expect(reads).toEqual(commits.slice(-50).reverse())
-    expect(heads).toBe(1)
-    reads.length = 0
-    expect((await reader.log({ from: commits[2] as string, limit: 2 })).map(({ oid }) => oid)).toEqual([
-      commits[2],
-      commits[1],
-    ])
-    expect(reads).toEqual([commits[2], commits[1]])
-    expect(heads).toBe(1)
-    expect(await reader.log({ from: initial, limit: 1_024 })).toEqual([
-      {
-        oid: initial,
-        parent: null,
-        parents: [],
-        trailers: [],
-        message: "initial\n",
-        writer: null,
-        instance: null,
-        seq: null,
-        provenance: null,
-        author: { name: "gitomic", email: "gitomic@localhost" },
-        committer: { name: "gitomic", email: "gitomic@localhost" },
-        timestamp: 946_684_800,
-      },
-    ])
   })
 
   test("with a batched backend, log is one pinned readHistory call over exactly the requested range", async () => {
@@ -151,7 +90,7 @@ describe("read-only reader", () => {
     expect(calls).toEqual([{ tips: [commits[2]], limit: 2 }])
   })
 
-  test.each(["batched", "per-commit"])("log %s IDs do not retain whole history backing storage", async (mode) => {
+  test("log IDs do not retain whole history backing storage", async () => {
     const { stdout, stderr } = await promisify(execFile)(
       "bun",
       [
@@ -177,9 +116,7 @@ describe("read-only reader", () => {
           const backend = {
             ...mem,
             readCommit: async (_repo, oid) => readCommit(oid),
-            readHistory: ${JSON.stringify(mode)} === "batched"
-              ? async () => [readCommit(tip), readCommit(parent)]
-              : undefined,
+            readHistory: async () => [readCommit(tip), readCommit(parent)],
           };
           const logReader = await openReader({ repo, backend });
           Bun.gc(true);

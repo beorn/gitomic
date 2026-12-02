@@ -131,7 +131,7 @@ describe("keeps: a transaction that is a merge", () => {
     })
   })
 
-  test("refused at the call: a repeat, a value that is no object id, a backend that cannot check ancestry", async () => {
+  test("refused at the call: a repeat, a value that is no object id", async () => {
     await forEachTarget(async (target) => {
       const { store, side } = await diverged(target)
       const head = await store.head()
@@ -139,11 +139,6 @@ describe("keeps: a transaction that is a merge", () => {
 
       await expect(store.transact(write, "repeat", { keeps: [side, side] })).rejects.toThrow(/more than once/u)
       await expect(store.transact(write, "not an id", { keeps: ["main"] })).rejects.toThrow(/invalid kept commit id/u)
-      const { isAncestor: _none, ...without } = target.backend
-      const blind = await open({ repo: target.repo, ref: MAIN, writer: "blind", backend: without })
-      await expect(blind.transact(write, "no ancestry", { keeps: [side] })).rejects.toThrow(
-        /needs a backend with isAncestor/u,
-      )
       // An empty list is no keeps at all: the ordinary no-op.
       expect((await store.transact(write, "empty", { keeps: [] })).oid).toBe(head)
       expect(await store.head()).toBe(head)

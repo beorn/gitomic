@@ -21,7 +21,7 @@ import { logGlobMatches, main, VERBS } from "../src/bin.js"
 import { objectOid } from "../src/git-object.js"
 import { createShellBackend, open, openReader, type CommitMeta, type GitomicBackend } from "../src/index.js"
 import { createMemBackend } from "../src/mem.js"
-import { perCommitReads, createBareRepo, git, gitWithInput } from "./helpers/git.js"
+import { createBareRepo, git, gitWithInput } from "./helpers/git.js"
 
 const ADDRESS = "repo#main"
 
@@ -780,15 +780,22 @@ describe("gitomic CLI — history reads", () => {
     })
   })
 
-  test("default log pins its start and requests fifty metadata reads, while -n requests only its count", async () => {
+  test("default log pins its start and asks for fifty records in one read, while -n asks only for its count", async () => {
     const { backend, store, tip } = await historyOfSize(53)
-    let reads = 0
+    const reads: Array<{ tips: readonly string[]; limit: number | undefined }> = []
+    let advanced = false
     const observed: GitomicBackend = {
-      ...perCommitReads(backend),
-      readCommit: async (repo, oid) => {
-        reads += 1
-        if (reads === 1) await store.transact(async (map) => map.set("late", "excluded"), "advance during log")
-        return backend.readCommit(repo, oid)
+      ...backend,
+      readCommit: async () => {
+        throw new Error("log reads history in one call, never commit by commit")
+      },
+      readHistory: async (repo, tips, options) => {
+        reads.push({ tips, limit: options?.limit })
+        if (!advanced) {
+          advanced = true
+          await store.transact(async (map) => map.set("late", "excluded"), "advance during log")
+        }
+        return backend.readHistory(repo, tips, options)
       },
     }
     const result = await run(observed, ["log", ADDRESS, "--json"])
@@ -796,12 +803,12 @@ describe("gitomic CLI — history reads", () => {
     const records = JSON.parse(result.stdout) as CommitMeta[]
     expect(records).toHaveLength(50)
     expect(records[0]?.oid).toBe(tip)
-    expect(reads).toBe(50)
-    reads = 0
+    expect(reads).toEqual([{ tips: [tip], limit: 50 }])
+    reads.length = 0
     const short = await run(observed, ["log", ADDRESS, "--at", tip, "-n", "2", "--json"])
     expect(short.code).toBe(0)
     expect((JSON.parse(short.stdout) as CommitMeta[]).map(({ oid }) => oid)).toEqual([tip, records[1]?.oid])
-    expect(reads).toBe(2)
+    expect(reads).toEqual([{ tips: [tip], limit: 2 }])
   })
 
   test("exactly 1024 records ending at parent=null succeeds and explains the empty filtered scope", async () => {
@@ -829,18 +836,19 @@ describe("gitomic CLI — history reads", () => {
       expect(result).toMatchObject({ code: 0, stdout: json.length > 0 ? "[]\n" : "" })
       for (const fact of [ADDRESS, tip, "absent/**", "1025", "first-parent"]) expect(result.stderr).toContain(fact)
     }
-    let reads = 0
+    const narrowed: Array<string | undefined> = []
     const observed: GitomicBackend = {
-      ...perCommitReads(backend),
-      readCommit: async (repo, oid) => {
-        reads += 1
-        return backend.readCommit(repo, oid)
+      ...backend,
+      readHistory: async (repo, tips, options) => {
+        narrowed.push(options?.path)
+        return backend.readHistory(repo, tips, options)
       },
     }
     const matched = await run(observed, ["log", ADDRESS, "counter", "-n", "1", "--json"])
     expect(matched).toMatchObject({ code: 0, stderr: "" })
     expect((JSON.parse(matched.stdout) as CommitMeta[]).map(({ oid }) => oid)).toEqual([tip])
-    expect(reads).toBe(1_024)
+    // The history read is the only route now: the per-commit fallback is gone, so this read must happen.
+    expect(narrowed.length).toBeGreaterThan(0)
   })
 
   test("native root history and binary diff preserve object identity without decoding values", async () => {
@@ -932,12 +940,10 @@ describe("gitomic CLI — history reads", () => {
   test.each([false, true])("late history failures never publish partial records (json=%s)", async (asJson) => {
     const { backend, tip } = await historyOfSize(4)
     const json = asJson ? ["--json"] : []
-    let metadata = 0
     const failingLog: GitomicBackend = {
-      ...perCommitReads(backend),
-      readCommit: async (repo, oid) => {
-        if (++metadata === 2) throw new Error("later metadata unavailable")
-        return backend.readCommit(repo, oid)
+      ...backend,
+      readHistory: async () => {
+        throw new Error("later metadata unavailable")
       },
     }
     const log = await run(failingLog, ["log", ADDRESS, "-n", "3", ...json])

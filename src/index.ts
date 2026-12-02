@@ -249,7 +249,7 @@ export async function open(options: OpenOptions): Promise<Store> {
         options?.trailers === undefined ? undefined : options.trailers.map(([key, value]) => [key, value] as const)
       try {
         rejectLegacyProvenance(options)
-        keeps = shapeKeeps(context, options?.keeps)
+        keeps = shapeKeeps(options?.keeps)
         author = cloneIdent(options?.author, "author")
         if (candidate !== undefined && typeof candidate !== "function") {
           throw new TypeError("candidate must be a function")
@@ -373,17 +373,7 @@ export async function openReader(options: OpenReaderOptions): Promise<Reader> {
       // One batched walk when the backend has one: a single git process for the
       // whole range instead of one per commit. The start is pinned above, so a
       // writer landing mid-read cannot leak into this history either way.
-      const commits: CommitMeta[] = []
-      if (context.backend.readHistory !== undefined) {
-        commits.push(...(await context.backend.readHistory(context.repo, [start], { limit })))
-      } else {
-        let oid: Oid | null = start
-        while (oid !== null && commits.length < limit) {
-          const commit = await context.backend.readCommit(context.repo, oid)
-          commits.push(commit)
-          oid = commit.parent
-        }
-      }
+      const commits: CommitMeta[] = [...(await context.backend.readHistory(context.repo, [start], { limit }))]
       // Other CommitMeta fields may borrow the history listing; callers retaining them must copy them.
       return commits.map((commit) => ({
         ...commit,
@@ -392,13 +382,13 @@ export async function openReader(options: OpenReaderOptions): Promise<Reader> {
         parents: commit.parents.map(ownUtf8),
       }))
     },
-    ...(context.backend.readHistory === undefined || context.backend.countHistory === undefined
+    ...(context.backend.countHistory === undefined
       ? {}
       : {
           async pathLog({ from, path, limit }: { from: Oid; path: string; limit: number }) {
             const start = validateOid(from)
             const [commits, chain] = await Promise.all([
-              (context.backend.readHistory as NonNullable<typeof context.backend.readHistory>)(context.repo, [start], {
+              context.backend.readHistory(context.repo, [start], {
                 limit,
                 path,
               }),
@@ -751,21 +741,13 @@ async function prepareReader(options: OpenReaderOptions): Promise<ReaderContext>
   return { repo, ref, backend, refresh, retainBlobValues: options.retainBlobValues ?? true }
 }
 
-type IsAncestor = NonNullable<GitomicBackend["isAncestor"]>
-
-/** The commits a transaction keeps, checked at the call: object ids, no repeat, and a backend that can refuse a kept one. */
-function shapeKeeps(
-  context: Pick<StoreContext, "backend">,
-  keeps: readonly Oid[] | undefined,
-): readonly Oid[] | undefined {
+/** The commits a transaction keeps, checked at the call: object ids, no repeat. */
+function shapeKeeps(keeps: readonly Oid[] | undefined): readonly Oid[] | undefined {
   if (keeps === undefined) return undefined
   if (!Array.isArray(keeps)) throw new TypeError("keeps must be an array of commit ids")
   if (keeps.length === 0) return undefined
   const shaped = keeps.map((oid) => validateOid(oid, "invalid kept commit id"))
   if (new Set(shaped).size !== shaped.length) throw new TypeError("keeps names a commit more than once")
-  if (context.backend.isAncestor === undefined) {
-    throw new TypeError("keeps needs a backend with isAncestor: the shell, iso or mem backend")
-  }
   return shaped
 }
 
@@ -834,10 +816,10 @@ async function transactSequenceBody<R>(
             const stepBase = current
             // Every attempt, before `update`: a keep the base already contains is refused by name, so a retry on a
             // tip that gained the commit can never write a second merge of it.
-            const keeps = shapeKeeps(context, stepOptions?.keeps)
+            const keeps = shapeKeeps(stepOptions?.keeps)
             for (const keep of keeps ?? []) {
               await context.backend.readCommit(context.repo, keep)
-              if (await (context.backend.isAncestor as IsAncestor)(context.repo, keep, stepBase)) {
+              if (await context.backend.isAncestor(context.repo, keep, stepBase)) {
                 throw new AlreadyKept(keep, stepBase)
               }
             }
