@@ -59,6 +59,15 @@ function indexedPackCount(repo: string): number {
   return fs.readFileSync(join(repo, "objects", "pack", "multi-pack-index")).readUInt32BE(8)
 }
 
+/** One pack of unreferenced blobs: a pack a test can delete without making a commit unreachable (#40398). */
+async function addBlobPack(repo: string): Promise<void> {
+  const ids: string[] = []
+  for (let index = 0; index < 2; index++) {
+    ids.push((await gitWithInput(repo, `blob ${index}`, "hash-object", "-w", "--stdin")).trim())
+  }
+  await gitWithInput(repo, `${ids.join("\n")}\n`, "pack-objects", "-q", join(repo, "objects", "pack", "pack"))
+}
+
 describe("maintainStore indexes every pack it holds, and deletes none (#33853)", () => {
   test("a store of several packs gets a multi-pack-index over all of them; packs and objects are unchanged", async () => {
     const { repo } = await store()
@@ -112,6 +121,26 @@ describe("keptStoreMaintenanceReason decides from files alone, at both edges (#3
     expect(keptStoreMaintenanceReason(repo)).toMatch(/does not start with its MIDX signature$/u)
     fs.writeFileSync(index, good.subarray(0, 8))
     expect(keptStoreMaintenanceReason(repo)).toMatch(/shorter than its 12-byte header$/u)
+  })
+
+  test("a pack deleted behind the index is a named reason to maintain, and the pass rebuilds the index (#40398)", async () => {
+    const { repo } = await store()
+    await addPack(repo, 0)
+    await addPack(repo, 1)
+    const beforeBlob = packNames(repo)
+    await addBlobPack(repo)
+    expect((await maintainStore(repo, { timeoutMs: 20_000 })).outcome).toBe("maintained")
+    expect(indexedPackCount(repo)).toBe(3)
+    const blobPack = packNames(repo).find((name) => !beforeBlob.includes(name))
+    expect(blobPack).toBeDefined()
+    fs.rmSync(join(repo, "objects", "pack", blobPack as string))
+
+    expect(keptStoreMaintenanceReason(repo)).toBe(
+      "the multi-pack-index names 3 packs but 2 exist: a pack behind it was deleted",
+    )
+    expect((await maintainStore(repo, { timeoutMs: 20_000 })).outcome).toBe("maintained")
+    expect(keptStoreMaintenanceReason(repo)).toBeUndefined()
+    expect(indexedPackCount(repo)).toBe(packNames(repo).length)
   })
 })
 

@@ -18,6 +18,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   utimesSync,
   writeFileSync,
@@ -83,6 +84,18 @@ function packSizes(repo: string): number[] {
   return readdirSync(directory)
     .filter((name) => name.endsWith(".pack"))
     .map((name) => statSync(join(directory, name)).size)
+}
+
+/** The pack-files the store holds, by name: a test deletes one to put an index behind a missing pack. */
+function packNames(repo: string): string[] {
+  return readdirSync(join(repo, "objects", "pack"))
+    .filter((name) => name.endsWith(".pack"))
+    .sort()
+}
+
+/** How many packs the store's multi-pack-index names, from its header (gitformat-pack: pack count at offset 8). */
+function readIndexedPacks(repo: string): number {
+  return readFileSync(join(repo, "objects", "pack", "multi-pack-index")).readUInt32BE(8)
 }
 
 /**
@@ -206,6 +219,28 @@ describe("maintainStore", () => {
     expect(packSizes(repo)).toEqual(sizesBefore)
     expect(await objectCount(repo)).toBe(objectsBefore)
     for (const object of small) expect((await git(repo, "cat-file", "-e", object)).trim()).toBe("")
+  })
+
+  test("a pack deleted behind the multi-pack-index is rebuilt out of it, never a failed pass (#40398)", async () => {
+    const { repo } = await storeWithLooseRefs(2)
+    await writePackOfBlobs(repo, 2, 512)
+    await writePackOfBlobs(repo, 2, 512)
+    const first = await maintainStore(repo, { timeoutMs: 20_000, looseObjectsMin: 1_000_000 })
+    expect(first.outcome).toBe("maintained")
+    const packs = packNames(repo)
+    expect(packs.length).toBe(2)
+    // Delete one indexed pack and add another, so the header count still agrees while a named pack is gone: the
+    // rebuild cannot be decided from the count and must come from the write's own refusal.
+    rmSync(join(repo, "objects", "pack", packs[0] as string))
+    await writePackOfBlobs(repo, 2, 512)
+    expect(packNames(repo).length).toBe(packs.length)
+
+    const repaired = await maintainStore(repo, { timeoutMs: 20_000, looseObjectsMin: 1_000_000 })
+
+    expect(repaired).toMatchObject({ outcome: "maintained", repo })
+    expect(packNames(repo).length).toBe(packs.length)
+    expect(readIndexedPacks(repo)).toBe(packs.length)
+    expect(await git(repo, "multi-pack-index", "verify")).toBeDefined()
   })
 
   test("more small packs than the gate folds one batch, deletes the packs it replaced, and leaves the rest", async () => {

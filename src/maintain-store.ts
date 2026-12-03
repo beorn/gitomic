@@ -301,7 +301,7 @@ export async function maintainStore(repo: string, options: MaintainStoreOptions 
     if (typeof packs === "string") throw new StepFailed("probe", 0, packs)
     const indexStart = performance.now()
     try {
-      if (packs > 0) await git(repo, "multi-pack-index", MAINTAIN_STORE_MULTI_PACK_INDEX_ARGS, timeoutMs)
+      if (packs > 0) await writeMultiPackIndex(repo, packs, timeoutMs)
     } finally {
       multiPackIndexMs = performance.now() - indexStart
     }
@@ -446,6 +446,48 @@ function readMultiPackIndex(repo: string): { packs: number } | { problem: string
 }
 
 /**
+ * How git names a multi-pack-index that lists packs no longer on disk: `multi-pack-index write` loads the existing
+ * index first and refuses to continue (hh 40398). `multi-pack-index expire` does not drop the missing entries.
+ */
+const STALE_MULTI_PACK_INDEX = /could not load pack \d+|failed to load pack in position \d+/u
+
+/**
+ * Write the store's multi-pack-index, rebuilding it when a pack behind the current index was deleted (hh 40398).
+ * The index is derived data, so removing it is the rebuild: the write that follows names every pack present now.
+ * Git has no flag that rewrites over a stale index, and expire leaves the missing entries in place, so without this
+ * every later pass failed on the same index while the copy went unmaintained. A pack is never removed, and an index
+ * that cannot be removed is a named failure, never a silent continue.
+ */
+async function writeMultiPackIndex(repo: string, packs: number, timeoutMs: number): Promise<void> {
+  const existing = readMultiPackIndex(repo)
+  if (!("problem" in existing) && existing.packs > packs) forgetMultiPackIndex(repo)
+  try {
+    await git(repo, "multi-pack-index", MAINTAIN_STORE_MULTI_PACK_INDEX_ARGS, timeoutMs)
+  } catch (error) {
+    // The header can agree on the count while naming other packs; the write is the only complete check, so its
+    // stale-index refusal is the second rebuild point.
+    if (!(error instanceof StepFailed) || !STALE_MULTI_PACK_INDEX.test(error.detail)) throw error
+    forgetMultiPackIndex(repo)
+    await git(repo, "multi-pack-index", MAINTAIN_STORE_MULTI_PACK_INDEX_ARGS, timeoutMs)
+  }
+}
+
+/** Remove the derived multi-pack-index so the next write rebuilds it; a failure to remove it is named, not ignored. */
+function forgetMultiPackIndex(repo: string): void {
+  const file = join(repo, "objects", "pack", "multi-pack-index")
+  try {
+    fs.unlinkSync(file)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return
+    throw new StepFailed(
+      "multi-pack-index",
+      0,
+      `could not remove the stale multi-pack-index at ${file}: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+}
+
+/**
  * A kept copy is maintained once this many packs sit outside its multi-pack-index (hh 33853): each fetch adds one, so
  * a copy read often is maintained about every 32 fetches, and most commands pay nothing.
  */
@@ -466,6 +508,10 @@ export function keptStoreMaintenanceReason(repo: string): string | undefined {
   const index = readMultiPackIndex(repo)
   if ("problem" in index) return index.problem
   const unindexed = packs - index.packs
+  // A pack deleted behind the index (hh 40398): the index names more packs than exist, and no pass can write over
+  // it. Naming that is what puts the copy back in front of maintainStore, which rebuilds the index.
+  if (unindexed < 0)
+    return `the multi-pack-index names ${index.packs} packs but ${packs} exist: a pack behind it was deleted`
   return unindexed > KEPT_STORE_UNINDEXED_PACK_LIMIT
     ? `${unindexed} packs outside the multi-pack-index (limit ${KEPT_STORE_UNINDEXED_PACK_LIMIT})`
     : undefined
