@@ -1334,6 +1334,72 @@ describe("gitomic project and checkout synchronization", () => {
       expect(readFileSync(join(checkout, "bystander.md"), "utf8")).toBe("# genuine unrelated stage\n")
     })
 
+    // @failure #40281 (@cto ffb15c19, live 2026-12-03T04:24:58Z): a writer projected its own admitted commit's bytes for
+    // one path before moving HEAD (the km tracker's local acknowledgement), and on-demand recovery to that very commit
+    // refused the checkout as dirt-unverifiable: "recovery path pm/@km/inbox/40069-tracker.md has raw bytes or mode
+    // different from recorded HEAD". The caller may name its ONE in-flight commit; bytes equal to that commit's blob are
+    // its own write, while a hand edit or another commit's bytes still refuse.
+    // @level l1 @consumer km recover-checkout (landing-projection-child recovery) @testonly none
+    describe("#40281: recovery names the writer's own in-flight commit", () => {
+      function inFlightCheckout(): { checkout: string; head: string; inFlight: string; other: string } {
+        const { checkout } = remoteFixture()
+        const head = git(checkout, "rev-parse", "HEAD")
+        writeFileSync(join(checkout, "tracked.md"), "# another commit's bytes\n")
+        git(checkout, "commit", "-qam", "another commit")
+        const other = git(checkout, "rev-parse", "HEAD")
+        git(checkout, "update-ref", "refs/heads/main", head)
+        git(checkout, "read-tree", head)
+        writeFileSync(join(checkout, "tracked.md"), "# the in-flight write\n")
+        git(checkout, "add", "tracked.md")
+        git(checkout, "commit", "-qm", "in-flight write")
+        const inFlight = git(checkout, "rev-parse", "HEAD")
+        git(checkout, "push", "-q", "origin", "main")
+        git(checkout, "fetch", "-q", "origin", "main")
+        // The writer's state: the ref, index and every other path still at HEAD; only its own path is already written.
+        git(checkout, "update-ref", "refs/heads/main", head)
+        git(checkout, "read-tree", head)
+        expect(worktreeDirtyPaths(checkout)).toEqual(["tracked.md"])
+        return { checkout, head, inFlight, other }
+      }
+
+      test("bytes equal to the named in-flight commit's blob recover to it", async () => {
+        const { checkout, inFlight } = inFlightCheckout()
+        const result = await projectCheckout({ repoRoot: checkout, recovery: true, inFlight })
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: true })
+        expect(git(checkout, "rev-parse", "HEAD")).toBe(inFlight)
+        expect(worktreeDirtyPaths(checkout)).toEqual([])
+        expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# the in-flight write\n")
+      })
+
+      test("without the named commit the same bytes still refuse, as before", async () => {
+        const { checkout, head } = inFlightCheckout()
+        const result = await projectCheckout({ repoRoot: checkout, recovery: true })
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: false, kind: "dirt-unverifiable" })
+        expect(git(checkout, "rev-parse", "HEAD")).toBe(head)
+      })
+
+      test("a hand edit of the same path still refuses and is kept", async () => {
+        const { checkout, head, inFlight } = inFlightCheckout()
+        writeFileSync(join(checkout, "tracked.md"), "# a hand edit\n")
+        const result = await projectCheckout({ repoRoot: checkout, recovery: true, inFlight })
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: false })
+        if (result.ok) throw new Error("only the in-flight commit's own bytes may be adopted")
+        expect(["dirt-unverifiable", "worktree-update-refused"]).toContain(result.kind)
+        expect(git(checkout, "rev-parse", "HEAD")).toBe(head)
+        expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# a hand edit\n")
+      })
+
+      test("bytes of another commit still refuse", async () => {
+        const { checkout, head, inFlight } = inFlightCheckout()
+        writeFileSync(join(checkout, "tracked.md"), "# another commit's bytes\n")
+        const result = await projectCheckout({ repoRoot: checkout, recovery: true, inFlight })
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: false })
+        if (result.ok) throw new Error("only the in-flight commit's own bytes may be adopted")
+        expect(["dirt-unverifiable", "worktree-update-refused"]).toContain(result.kind)
+        expect(git(checkout, "rev-parse", "HEAD")).toBe(head)
+      })
+    })
+
     test("after the commit is pushed, project repairs the index to HEAD and reports it", async () => {
       const { checkout } = remoteFixture()
       const { parent, head } = commitThenLeaveIndexAtParent(checkout)

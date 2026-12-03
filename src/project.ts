@@ -729,6 +729,8 @@ function verifyRecoveryContent(
   target: string,
   baseEnv?: NodeJS.ProcessEnv,
   mismatches?: string[],
+  /** #40281: paths proven to be the caller's named in-flight commit's own bytes, already staged as authored. */
+  ownWrites?: ReadonlySet<string>,
 ): void {
   const delta = git(
     repoRoot,
@@ -740,6 +742,7 @@ function verifyRecoveryContent(
     throw new Error(`cannot read recovery transition paths ${baseline} -> ${target}: ${gitDetail(delta)}`)
   }
   for (const path of nulPaths(delta.stdout)) {
+    if (ownWrites?.has(path) === true) continue
     const expected = baselinePath(repoRoot, head, path, baseEnv)
     if (!capturesEqual(expected, readCapturedPath(repoRoot, path))) {
       if (mismatches !== undefined) {
@@ -1832,6 +1835,13 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
 export interface RemoteFirstProjectionRequest {
   /** Select the on-demand retained-stage recovery contract. */
   readonly recovery?: true | undefined
+  /**
+   * #40281 (@cto ffb15c19): with `recovery`, the caller's ONE admitted commit whose bytes it has already written for some
+   * paths before moving the ref (a writer's local acknowledgement). A path whose raw bytes and mode equal its blob in
+   * this commit, and in the target, is that writer's own in-flight write: recovery stages it like an authored landing
+   * path instead of refusing it as dirt. Any other bytes (a hand edit, another commit's) still refuse.
+   */
+  readonly inFlight?: string | undefined
   /** The checkout whose projection catches up. */
   readonly repoRoot: string
   /** The durable commit returned by the transport, contained in the fetched source. */
@@ -2134,7 +2144,15 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
   const stale = new Set(matching.staleRendered.map((entry) => entry.path))
   const remainingDirtyPaths =
     stale.size === 0 ? expectedDirtyPaths : expectedDirtyPaths.filter((path) => !stale.has(path))
-  const stagedPaths = request.recovery === true ? [] : [...new Set([...authoredPaths, ...matching.paths])]
+  // #40281: in recovery only the named in-flight commit's own bytes are staged; nothing else is ever adopted.
+  const inFlight = request.recovery === true ? request.inFlight : undefined
+  const ownWrites =
+    inFlight === undefined
+      ? []
+      : matching.paths.filter((path) =>
+          capturesEqual(baselinePath(repoRoot, inFlight, path), readCapturedPath(repoRoot, path)),
+        )
+  const stagedPaths = request.recovery === true ? ownWrites : [...new Set([...authoredPaths, ...matching.paths])]
   const authored = stageAuthoredPaths(
     repoRoot,
     ref,
@@ -2188,6 +2206,9 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
         localTip,
         authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? localTip,
         to,
+        undefined,
+        undefined,
+        new Set(ownWrites),
       )
     } catch (error) {
       return {
@@ -2271,8 +2292,9 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
   const restoredOutcome = (outcome: RemoteFirstProjectionOutcome): RemoteFirstProjectionOutcome => {
     if (restorations.length === 0 || !outcome.ok) return outcome
     if (outcome.kind === "synchronized") return { ...outcome, restoredStaleRendering: restorations }
-    if (outcome.kind === "already-current")
+    if (outcome.kind === "already-current") {
       return { ...outcome, kind: "synchronized", restoredStaleRendering: restorations }
+    }
     return outcome
   }
   // The verification delegate receives from=to in recovery, but the whole operation entered at localTip.
@@ -2303,6 +2325,13 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
 export interface ProjectCheckoutRequest {
   /** Retain genuine stages during explicitly requested on-demand recovery. */
   readonly recovery?: true | undefined
+  /**
+   * #40281 (@cto ffb15c19): with `recovery`, the caller's ONE admitted commit whose bytes it has already written for some
+   * paths before moving the ref (a writer's local acknowledgement). A path whose raw bytes and mode equal its blob in
+   * this commit, and in the target, is that writer's own in-flight write: recovery stages it like an authored landing
+   * path instead of refusing it as dirt. Any other bytes (a hand edit, another commit's) still refuse.
+   */
+  readonly inFlight?: string | undefined
   /** The checkout to project. */
   readonly repoRoot: string
   /** Remote to fetch from. Defaults to "origin". */
@@ -2410,6 +2439,7 @@ export async function projectCheckout(request: ProjectCheckoutRequest): Promise<
       sourceRef,
       expectedDirtyPaths,
       recovery: request.recovery,
+      ...(request.inFlight !== undefined ? { inFlight: request.inFlight } : {}),
       ...(request.remoteTimeoutMs !== undefined ? { remoteTimeoutMs: request.remoteTimeoutMs } : {}),
       ...(request.beforeRefAdvance !== undefined ? { beforeRefAdvance: request.beforeRefAdvance } : {}),
     },
