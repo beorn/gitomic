@@ -39,3 +39,23 @@ export function historyEdgesByteOverflow(repo: string, maxBytes: number, bytes: 
 export function historyEdgesRecordOverflow(repo: string, maxRecords: number): HistoryEdgesOverflow {
   return new HistoryEdgesOverflow(`history edges in ${repo} exceeded maxRecords ${maxRecords} commits`)
 }
+
+/**
+ * `readHistory`'s `skip`, validated the same way by the shell and mem backends (#41276 S1, @cto b0253fa1): a
+ * non-negative safe integer over the FIRST-PARENT chain. With `allParents` or `path` the commit at a depth is not one
+ * commit on one line, so either is refused by name rather than answered differently per backend.
+ */
+export function historySkip(options: {
+  readonly skip?: number
+  readonly allParents?: boolean
+  readonly path?: string
+}): number {
+  if (options.skip === undefined) return 0
+  if (!Number.isSafeInteger(options.skip) || options.skip < 0) {
+    throw new TypeError(`readHistory skip must be a non-negative integer, got ${String(options.skip)}`)
+  }
+  if (options.allParents === true || options.path !== undefined) {
+    throw new TypeError("readHistory skip counts the first-parent chain; it is never combined with allParents or path")
+  }
+  return options.skip
+}

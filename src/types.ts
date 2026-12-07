@@ -393,6 +393,12 @@ export type GitomicBackend = {
        * comparison to what comes back. Never combined with `allParents`.
        */
       readonly path?: string
+      /**
+       * Pass over the first `skip` commits of the first-parent chain before reading (git rev-list --skip), so
+       * `{ skip: k, limit: 1 }` reads the ONE commit at first-parent depth k in one process (#41276 S1, @cto b0253fa1).
+       * First-parent only: refused by name with `allParents` or `path`, and when it is not a non-negative integer.
+       */
+      readonly skip?: number
     },
   ): Promise<CommitMeta[]>
   /** How many commits the first-parent chain from `tip` holds, `tip` included, counted in ONE process (#33840). */

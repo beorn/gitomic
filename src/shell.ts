@@ -25,6 +25,7 @@ import {
   historyEdgesByteOverflow,
   historyEdgesRecordOverflow,
   normalizeHistoryEdgeByteCap,
+  historySkip,
   normalizeHistoryEdgeRecordCap,
 } from "./history-edges.ts"
 import { journalLeaseRejection, type LeaseRejectionUpdate } from "./lease-journal.ts"
@@ -1916,9 +1917,11 @@ async function readHistory(
     readonly limit?: number
     readonly allParents?: boolean
     readonly path?: string
+    readonly skip?: number
   } = {},
   baseEnv?: NodeJS.ProcessEnv,
 ): Promise<CommitMeta[]> {
+  const skip = historySkip(options)
   if (tips.length === 0) return []
   if (options.path !== undefined && options.allParents === true) {
     throw new TypeError("readHistory path narrows the first-parent walk; it is never combined with allParents")
@@ -1935,6 +1938,7 @@ async function readHistory(
       // one process; the first-parent chain stays the default for every existing caller.
       ...(options.allParents === true ? [] : ["--first-parent"]),
       ...limit,
+      ...(skip === 0 ? [] : [`--skip=${skip}`]),
       "--no-commit-header",
       "--format=%H%x00%P%x00%ct%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x00",
       "--stdin",
@@ -1946,7 +1950,7 @@ async function readHistory(
     // This call consumes complete output; buffering avoids one pipe delivery per commit.
     { baseEnv, input: revisions, env: { GIT_FLUSH: "0" } },
   )
-  return await decodeHistoryOutput(output)
+  return decodeHistoryOutput(output)
 }
 
 /** Fields decoded between cooperative yields (#38805); one slice is a few hundred microseconds of work. */

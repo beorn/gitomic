@@ -43,6 +43,7 @@ import {
   historyEdgesByteOverflow,
   historyEdgesRecordOverflow,
   normalizeHistoryEdgeByteCap,
+  historySkip,
   normalizeHistoryEdgeRecordCap,
 } from "./history-edges.ts"
 
@@ -302,8 +303,14 @@ export function createMemBackend(): GitomicBackend {
   const readHistory = async (
     name: string,
     tips: readonly Oid[],
-    options: { readonly exclude?: readonly Oid[]; readonly limit?: number; readonly allParents?: boolean } = {},
+    options: {
+      readonly exclude?: readonly Oid[]
+      readonly limit?: number
+      readonly allParents?: boolean
+      readonly skip?: number
+    } = {},
   ): Promise<CommitMeta[]> => {
+    let skip = historySkip(options)
     const commits = getRepo(name).commits
     const exclude = new Set(options.exclude ?? [])
     const limit = options.limit ?? Number.POSITIVE_INFINITY
@@ -319,7 +326,8 @@ export function createMemBackend(): GitomicBackend {
         const commit = commits.get(oid)
         if (commit === undefined) throw new Error(`unknown commit: ${oid}`)
         seen.add(oid)
-        read.push(parseCommit(oid, commit.content))
+        if (skip > 0) skip -= 1
+        else read.push(parseCommit(oid, commit.content))
         if (options.allParents === true) for (const parent of commit.parents) stack.push(parent)
         else if (commit.parents[0] !== undefined) stack.push(commit.parents[0])
       }
