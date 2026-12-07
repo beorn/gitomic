@@ -668,6 +668,37 @@ describe("gitomic project and checkout synchronization", () => {
       expect(worktreeDirtyPaths(checkout)).toEqual([])
     })
 
+    // @failure A caller environment's GIT_AUTHOR_DATE / GIT_COMMITTER_DATE (a seat's, passed through by its starter)
+    // stamps the unattributed-direct-edit commit with a time that is not when the edit was found (hh #41894).
+    test("the unattributed direct edit commit carries its own names and dates, never the caller's", async () => {
+      const { checkout, landAtOrigin } = remoteFixture(true)
+      rmSync(join(checkout, "tracked.md"))
+      landAtOrigin("tracked.md", "# remote edit\n")
+      advancePastQuietPeriod()
+      vi.stubEnv("GIT_AUTHOR_NAME", "@dev/parent")
+      vi.stubEnv("GIT_AUTHOR_EMAIL", "parent@example.invalid")
+      vi.stubEnv("GIT_AUTHOR_DATE", "2001-01-01T00:00:00Z")
+      vi.stubEnv("GIT_COMMITTER_NAME", "@dev/parent")
+      vi.stubEnv("GIT_COMMITTER_EMAIL", "parent@example.invalid")
+      vi.stubEnv("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z")
+
+      const result = await projectCheckoutWithSetAside({ repoRoot: checkout })
+
+      expect(result).toMatchObject({ ok: true, kind: "set-aside" })
+      if (!result.ok || result.kind !== "set-aside") throw new Error("expected set-aside outcome")
+      const year = String(new Date(Date.now()).getUTCFullYear())
+      expect(
+        git(
+          checkout,
+          "log",
+          "-1",
+          "--format=%an <%ae> %ad|%cn <%ce> %cd",
+          "--date=format-local:%Y",
+          result.preserveRef,
+        ),
+      ).toBe(`unattributed direct edit <unattributed@invalid> ${year}|gitomic <gitomic@invalid> ${year}`)
+    })
+
     test("a blocking executable-mode change keeps its mode in the preserved tree", async () => {
       const { checkout, landAtOrigin } = remoteFixture(true)
       chmodSync(join(checkout, "tracked.md"), 0o755)

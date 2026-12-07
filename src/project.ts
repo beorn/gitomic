@@ -2638,11 +2638,16 @@ function preserveDirtyTree(
       return { preserveRef, commit: existing.stdout }
     }
     const message = `unattributed direct edit, found at ${new Date().toISOString()}\n\nSet aside blocking checkout paths:\n${captures.map((capture) => `${capture.kind === "absent" ? "rm" : "put"} ${capture.path}`).join("\n")}\n`
+    // All six identity variables (hh #41894): a caller's environment may carry a seat's GIT_AUTHOR_DATE or
+    // GIT_COMMITTER_DATE, and the found-at time in the message is the one this commit claims.
+    const at = `@${Math.floor(Date.now() / 1000)} +0000`
     const commit = gitWithInput(repoRoot, ["commit-tree", tree.stdout, "-p", localTip], Buffer.from(message), {
       GIT_AUTHOR_NAME: "unattributed direct edit",
       GIT_AUTHOR_EMAIL: "unattributed@invalid",
+      GIT_AUTHOR_DATE: at,
       GIT_COMMITTER_NAME: "gitomic",
       GIT_COMMITTER_EMAIL: "gitomic@invalid",
+      GIT_COMMITTER_DATE: at,
     })
     if (commit.status !== 0 || commit.stdout === "") {
       throw new Error(`cannot commit preservation tree: ${gitDetail(commit)}`)
