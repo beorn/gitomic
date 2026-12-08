@@ -23,7 +23,8 @@ describe("a refused ref names the repository, a ref it holds, and the form that 
       expect(message).toContain("refs/heads/main")
       expect(message).toMatch(/<repo>#<ref>/)
       expect(message).toContain("HEAD and a bare commit sha are revisions, not refs")
-      expect(message).toContain("Needed a single revision")
+      // Git's own answer stays the cause: the kept reader (42107) answers a ref it cannot resolve as missing.
+      expect(message).toContain('Cause: git cat-file --batch answered "refs/heads/absent-branch" missing')
     } finally {
       await fixture.cleanup()
     }

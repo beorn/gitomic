@@ -272,6 +272,51 @@ async function createGitWrapper(): Promise<{
       "  process.stdout.write(process.env.GITOMIC_FAKE_BATCH_CHECK)",
       "  process.exit(0)",
       "}",
+      // The kept reader (42107): every name read is answered as an empty commit at GITOMIC_FAKE_HEAD, until EOF.
+      'if (args.includes("cat-file") && args.includes("--batch")) {',
+      '  let pending = ""',
+      '  process.stdin.on("data", (chunk) => {',
+      "    pending += chunk",
+      '    for (let at = pending.indexOf("\\n"); at >= 0; at = pending.indexOf("\\n")) {',
+      "      pending = pending.slice(at + 1)",
+      "      process.stdout.write(`${process.env.GITOMIC_FAKE_HEAD} commit 0\\n\\n`)",
+      "    }",
+      "  })",
+      '  process.stdin.on("end", () => process.exit(0))',
+      "  return",
+      "}",
+      // The kept ref writer (42107): start, prepare and commit answered as git answers them, and each configured
+      // refusal below ends the process at a prepare with git's exit code, as a refused prepare does.
+      'if (args.includes("update-ref") && args.includes("--stdin")) {',
+      "  const refusal = () => {",
+      "    if (process.env.GITOMIC_UPDATE_REF_ERRORS) {",
+      "      const errors = JSON.parse(process.env.GITOMIC_UPDATE_REF_ERRORS)",
+      "      const mark = process.env.GITOMIC_UPDATE_REF_ERRORS_MARK",
+      '      const seen = existsSync(mark) ? Number(readFileSync(mark, "utf8")) : 0',
+      "      writeFileSync(mark, String(seen + 1))",
+      "      return seen < errors.length ? { text: errors[seen], code: 128 } : undefined",
+      "    }",
+      "    if (process.env.GITOMIC_UPDATE_REF_ERROR) return { text: process.env.GITOMIC_UPDATE_REF_ERROR, code: 128 }",
+      '    if (process.env.GITOMIC_FAIL_UPDATE_REF === "true") return { text: "fatal: simulated persistent update-ref failure\\n", code: 1 }',
+      "    return undefined",
+      "  }",
+      '  let pending = ""',
+      '  process.stdin.on("data", (chunk) => {',
+      "    pending += chunk",
+      '    for (let at = pending.indexOf("\\n"); at >= 0; at = pending.indexOf("\\n")) {',
+      "      const line = pending.slice(0, at)",
+      "      pending = pending.slice(at + 1)",
+      '      if (line === "start" || line === "commit") process.stdout.write(`${line}: ok\\n`)',
+      '      if (line !== "prepare") continue',
+      "      const refused = refusal()",
+      '      if (refused === undefined) { process.stdout.write("prepare: ok\\n"); continue }',
+      "      process.stderr.write(refused.text)",
+      "      process.exit(refused.code)",
+      "    }",
+      "  })",
+      '  process.stdin.on("end", () => process.exit(0))',
+      "  return",
+      "}",
       'if (args[0] === "--version") {',
       '  process.stdout.write(`git version ${process.env.GITOMIC_FAKE_GIT_VERSION ?? "2.39.0"}\\n`)',
       "  process.exit(0)",
@@ -492,11 +537,12 @@ describe("shell backend failure boundaries", { concurrent: false }, () => {
     })
     try {
       const trace = join(fixture.repo, "write-durability-trace.json")
-      const store = await open({ repo: fixture.repo, ref: "main", writer: "durable-writer" })
+      // Traced from the store's first Git process: the kept processes (42107) start once and serve both writes.
+      const backend = createShellBackend({ baseEnv: { ...process.env, GIT_TRACE2_EVENT: trace } })
+      const store = await open({ repo: fixture.repo, ref: "main", writer: "durable-writer", backend })
       await store.transact(async (map) => map.set("obsolete", "remove me"), "seed deletion")
       const base = await store.head()
       synced.length = 0
-      process.env.GIT_TRACE2_EVENT = trace
 
       await store.transact(async (map) => {
         map.set("first", "durable")
@@ -509,24 +555,27 @@ describe("shell backend failure boundaries", { concurrent: false }, () => {
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line) as TraceEvent)
-      const writeCommands = ["hash-object", "mktree", "commit-tree", "update-ref"]
-      for (const command of writeCommands) {
-        const starts = events.filter((event) => event.event === "start" && event.argv?.includes(command))
-        expect(starts.length, `${command} did not run`).toBeGreaterThan(0)
-        for (const event of starts) {
+      const starts = (command: string) =>
+        events.filter((event) => event.event === "start" && event.argv?.includes(command))
+      for (const command of ["hash-object", "mktree", "update-ref"]) {
+        expect(starts(command).length, `${command} did not run`).toBeGreaterThan(0)
+        for (const event of starts(command)) {
           expect(event.argv).toContain("core.fsync=loose-object,reference")
           expect(event.argv).toContain("core.fsyncMethod=fsync")
         }
       }
-      expect(events.filter((event) => event.event === "start" && event.argv?.includes("hash-object"))).toHaveLength(1)
-      // One tree write per rebuilt depth (the root, one, one/two), and no whole-tree index (27155).
-      expect(events.filter((event) => event.event === "start" && event.argv?.includes("mktree"))).toHaveLength(3)
-      expect(events.filter((event) => event.event === "start" && event.argv?.includes("read-tree"))).toHaveLength(0)
-      // One ref write per transaction: the publish. No pin, no unpin, no
-      // multi-command ref transaction to sequence them.
-      const refWrites = events.filter((event) => event.event === "start" && event.argv?.includes("update-ref"))
-      expect(refWrites).toHaveLength(1)
-      expect(refWrites[0]?.argv).not.toContain("--stdin")
+      // One kept process per command for both writes: the reader, the blob and the commit writer, the tree
+      // writer, and the ref writer, which runs each publish as one `--stdin` transaction.
+      expect(starts("cat-file")).toHaveLength(1)
+      expect(starts("hash-object")).toHaveLength(2)
+      expect(starts("mktree")).toHaveLength(1)
+      expect(starts("update-ref")).toHaveLength(1)
+      expect(starts("update-ref")[0]?.argv).toContain("--stdin")
+      // No whole-tree index (27155), no commit-tree for an unsigned commit, and no history walk to find what a
+      // write made: the objects synced are the ones it wrote.
+      expect(starts("read-tree")).toHaveLength(0)
+      expect(starts("commit-tree")).toHaveLength(0)
+      expect(starts("rev-list")).toHaveLength(0)
       if (process.platform !== "linux") return
       const committed = await store.head()
       const objects = (
@@ -632,15 +681,17 @@ describe("shell backend failure boundaries", { concurrent: false }, () => {
     }
   })
 
+  // Each write reports whether it reused the candidate's tree or built one (39597); the trees are written on one kept
+  // `mktree` (42107), so its process count no longer says how many trees were built.
   test.each([
-    { edit: "unchanged", treeBuilds: 2 },
-    { edit: "materialized again", treeBuilds: 4 },
-    { edit: "after materialization", treeBuilds: 4 },
-  ])("lands the effective candidate tree without rebuilding it when $edit", async ({ edit, treeBuilds }) => {
+    { edit: "unchanged", reused: [false, true] },
+    { edit: "materialized again", reused: [false, false, true] },
+    { edit: "after materialization", reused: [false, false] },
+  ])("lands the effective candidate tree without rebuilding it when $edit", async ({ edit, reused }) => {
     const fixture = await createBareRepo()
     try {
-      const trace = join(fixture.repo, "candidate-tree-trace.jsonl")
-      const backend = createShellBackend({ baseEnv: { ...process.env, GIT_TRACE2_EVENT: trace } })
+      const reports: gitomic.WriteCommitStats[] = []
+      const backend = createShellBackend({ onWriteCommit: (stats) => reports.push(stats) })
       const store = await open({ repo: fixture.repo, ref: "main", backend })
       let candidate: string | undefined
       const landed = await store.transact(async (map) => map.set("docs/a.md", "original\n"), "Land the proposed tree", {
@@ -657,14 +708,7 @@ describe("shell backend failure boundaries", { concurrent: false }, () => {
       const tree = (oid: string) => git(fixture.repo, "show", "-s", "--format=%T", oid)
       if (edit === "after materialization") expect(await tree(landed.oid)).not.toBe(await tree(candidate!))
       else expect(await tree(landed.oid)).toBe(await tree(candidate!))
-
-      const events = (await readFile(trace, "utf8"))
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line) as TraceEvent)
-      expect(events.filter((event) => event.event === "start" && event.argv?.includes("mktree"))).toHaveLength(
-        treeBuilds,
-      )
+      expect(reports.map((report) => report.reuse)).toEqual(reused)
     } finally {
       await fixture.cleanup()
     }
@@ -696,8 +740,9 @@ describe("shell backend failure boundaries", { concurrent: false }, () => {
       expect(reports).toHaveLength(2)
       expect(reports[0]!.reuse).toBe(false)
       expect(reports[1]).toMatchObject({ reuse: true })
-      expect(reports[1]!.children).toBeGreaterThan(0)
-      expect(reports[1]!.children).toBeLessThan(reports[0]!.children)
+      // The kept processes the seed started serve both later writes: neither starts a Git process (42107).
+      expect(reports[0]!.children).toBe(0)
+      expect(reports[1]!.children).toBe(0)
     } finally {
       await fixture.cleanup()
     }
@@ -2108,9 +2153,10 @@ describe("shell backend failure boundaries", { concurrent: false }, () => {
           (error: unknown) => ({ result: undefined, error }),
         )
         const updateRefs = updateRefCalls()
+        // The kept processes (42107) arm their own idle and stop timers: only the schedule's pauses are the wait.
         const pauses = timers.mock.calls
           .map(([, delay]) => delay)
-          .filter((delay): delay is number => typeof delay === "number" && delay >= 50)
+          .filter((delay): delay is number => typeof delay === "number" && [50, 150, 450, 1350].includes(delay))
         return { ...outcome, updateRefs, pauses }
       } finally {
         now?.mockRestore()

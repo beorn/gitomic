@@ -467,16 +467,35 @@ export function encodeCommit(input: {
   /** Omitted, gitomic's own identity. */
   committer?: Ident
 }): GitObject {
+  const content = commitContent(input)
+  return { type: "commit", content, oid: objectOid("commit", content) }
+}
+
+/**
+ * An unsigned commit's exact bytes, as `git commit-tree` writes them for an ident {@link identProblem} accepts: the
+ * shell backend hands these to `hash-object -t commit` (42107), so all three backends write one object id.
+ */
+export function commitContent(input: {
+  tree: Oid
+  parent?: Oid
+  /** Every parent in order; overrides `parent` when given. */
+  parents?: readonly Oid[]
+  timestamp: number
+  message: string
+  /** Omitted, the committer. */
+  author?: Ident
+  /** Omitted, gitomic's own identity. */
+  committer?: Ident
+}): Buffer {
   const parents = input.parents ?? (input.parent === undefined ? [] : [input.parent])
   const parent = parents.map((oid) => `parent ${oid}\n`).join("")
   const committer = input.committer ?? GITOMIC_IDENT
   const author = input.author ?? committer
   const line = ({ name, email }: Ident) => `${name} <${email}> ${input.timestamp} +0000`
-  const content = Buffer.from(
+  return Buffer.from(
     `tree ${input.tree}\n${parent}author ${line(author)}\ncommitter ${line(committer)}\n\n${input.message}`,
     "utf8",
   )
-  return { type: "commit", content, oid: objectOid("commit", content) }
 }
 
 type TreeNode = {

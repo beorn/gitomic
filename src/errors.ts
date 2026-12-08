@@ -357,6 +357,38 @@ export class GitTimeout extends Error {
   }
 }
 
+/**
+ * A Git process the shell backend keeps open ended while a request was in it, so that request did not finish and
+ * what it changed is unknown until it is read again. The next request starts a fresh process. Facts only: the
+ * command, how it ended and what it said on stderr during that request.
+ */
+export class GitProcessEnded extends Error {
+  /** The kept Git command, as `git <subcommand>`. */
+  readonly command: string
+  /** Its exit code, or `null` when a signal ended it or it never started. */
+  readonly code: number | null
+  /** The signal that ended it, or `null`. */
+  readonly signal: NodeJS.Signals | null
+  /** What it wrote to stderr during the request it ended in. */
+  readonly stderr: string
+  override readonly name = "GitProcessEnded"
+
+  constructor(
+    command: string,
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    stderr: string,
+    options?: ErrorOptions,
+  ) {
+    const how = signal !== null ? `was ended by ${signal}` : code !== null ? `exited with code ${code}` : "ended"
+    super(`${command} ${how} while a request was in it${stderr.trim() ? `: ${stderr.trim()}` : ""}`, options)
+    this.command = command
+    this.code = code
+    this.signal = signal
+    this.stderr = stderr
+  }
+}
+
 /** A native Git process terminated by an observed signal. The caller owns cancellation policy. */
 export class GitSignaled extends Error {
   readonly command: string
