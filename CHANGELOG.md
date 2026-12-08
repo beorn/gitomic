@@ -1,9 +1,12 @@
 # Changelog
 
-## 0.11.0 — 2026-10-28
+## 0.11.0 — 2026-12-08
+
+Drafted 2026-10-28 and first published now; the 71 commits since the draft are summarised in the first Breaking entry and the last Added entry.
 
 ### Breaking
 
+- Every `GitomicBackend` must implement `isAncestor` and `readHistory` (#40061); `readHistory` can skip to the commit at a first-parent depth.
 - `GitomicBackend.readTreeDiff(repo, from, to)` is required (#29809): the paths
   whose entry, oid or mode, differs between two commits' trees, as `TreeChange`
   `{ path, from, to }` (a `TreeEntry` on each side, `undefined` where the path is
@@ -29,6 +32,7 @@
 
 ### Added
 
+- Since the October draft: `keptRepositoryName` (the kept copy's directory name); the actor reads its token from `<VARIABLE>` or the file `<VARIABLE>_FILE`; a reader can opt out of the snapshot blob memo; the journal records every offered ref with its candidate's receipt; each write reports its Git children and candidate reuse. Performance: buffered cat-file batch checks, reuse of the checked candidate tree, history reads decoded in slices, bounded cold named-ref admission, and fetches of only the named refs not already held. Kept Git processes read the repository config once and are reaped when their host ends; a transaction makes its backend calls one at a time.
 - `gitomic log --stop-at <oid>` bounds a path-filtered read at a caller-supplied ancestor: the anchor commit is
   examined and the first-parent walk then ends, so a filter that matches nothing costs the distance to the anchor
   instead of the whole history (160.6 s and 100 pages on a 101,928-commit chain). An anchor that is not an ancestor
