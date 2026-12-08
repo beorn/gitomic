@@ -829,8 +829,11 @@ async function transactSequenceBody<R>(
             const base = createSnapshotBase(context.backend, context.repo, stepBase)
             const prefetch = (update as PrefetchingUpdate)[PREFETCH_PATHS]
             if (prefetch !== undefined) {
-              // Each edit path is exposed before its value is read, as every read of the base is.
-              await base.prefetch(await Promise.all([...prefetch].map((path) => exposedPath(base, path))))
+              // Each edit path is exposed before its value is read, as every read of the base is. One backend call at
+              // a time, as everywhere in a transaction (settleWrite says why).
+              const exposed: string[] = []
+              for (const path of prefetch) exposed.push(await exposedPath(base, path))
+              await base.prefetch(exposed)
             }
             const { map, changes, modeSources } = makeOverlay(base)
             await update(map, stepBase, { tips })
@@ -1023,9 +1026,13 @@ async function settleWrite(base: SnapshotBase, changes: ReadonlyMap<string, Blob
   for (const path of added) {
     for (let cut = path.indexOf("/"); cut >= 0; cut = path.indexOf("/", cut + 1)) ancestors.add(path.slice(0, cut))
   }
-  await Promise.all([...changes.keys(), ...ancestors].map((path) => base.resolveExact(path)))
+  // One backend call at a time: a host times each call a transaction makes as one interval of its own and sums them
+  // (km's transactLocal stage, whose calls "are sequential inside the stage"), so reads that went out together would be
+  // counted once. A write touches a handful of paths, each one lookup on the kept reader.
+  for (const path of [...changes.keys(), ...ancestors]) await base.resolveExact(path)
   // A path the base holds as a file has nothing under it; only an added path it does not hold may name its directory.
-  await Promise.all(added.filter((path) => !base.has(path)).map((path) => base.listPrefix(`${path}/`)))
+  const unlisted = added.filter((path) => !base.has(path))
+  for (const path of unlisted) await base.listPrefix(`${path}/`)
   // A listed path is under an added one when one of its directories is added: linear in the listing.
   const adding = new Set(added)
   const under = [...base.listing.keys()].filter((path) => {

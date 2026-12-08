@@ -226,6 +226,87 @@ describe("transact reads only the base values it names (mem, 20,000 entries)", (
   })
 })
 
+/**
+ * A backend that tracks how many of its calls are in flight, and the most it ever held at once. A host that times a
+ * transaction's backend calls (km's transactLocal stage) charges each call as one interval and sums them; two calls
+ * in flight at once would be counted once and timed as one.
+ */
+function trackInFlight(source: GitomicBackend): { backend: GitomicBackend; peak(): number; reset(): void } {
+  let inFlight = 0
+  let peak = 0
+  const settle = <T>(result: T): T => {
+    if (!(result instanceof Promise)) {
+      inFlight -= 1
+      return result
+    }
+    return result.finally(() => {
+      inFlight -= 1
+    }) as T
+  }
+  const backend = new Proxy(source, {
+    get(target, property, receiver) {
+      const value: unknown = Reflect.get(target, property, receiver)
+      // The streaming history read hands back an iterable, not a call that ends; no transaction makes it.
+      if (typeof value !== "function" || property === "readHistoryEdges") return value
+      return (...args: unknown[]) => {
+        inFlight += 1
+        peak = Math.max(peak, inFlight)
+        try {
+          return settle(Reflect.apply(value, target, args))
+        } catch (error) {
+          inFlight -= 1
+          throw error
+        }
+      }
+    },
+  })
+  return {
+    backend,
+    peak: () => peak,
+    reset: () => {
+      peak = inFlight
+    },
+  }
+}
+
+describe("a transaction makes its backend calls one at a time (42107)", () => {
+  // km's state rail times every backend call a write makes as one disjoint interval of its transactLocal stage and
+  // counts them (km-storage state-mutation-stage-timings.ts, TransactLocalDetail: "The calls are sequential inside the
+  // stage"). Scoped base reads that went out together broke that count (km git-state-mutation-sink.test.ts, 25947).
+  test("a transact adding files in new and existing directories, and an apply of three edits, never hold two at once", async () => {
+    const tracked = trackInFlight(createMemBackend())
+    const store = await open({ repo: "one-at-a-time", ref: "main", writer: "worker", backend: tracked.backend })
+    const parent = await seedNotes(store, 50)
+    const snapshot = store.at(parent)
+    const expects = await Promise.all([4, 5, 6].map((index) => snapshot.oid(notePath(index))))
+    tracked.reset()
+
+    const written = await store.transact(async (map) => {
+      map.set("a/one.md", "one\n")
+      map.set("b/c/two.md", "two\n")
+      map.set(notePath(1), "edited\n")
+      map.delete(notePath(2))
+    }, "write in three directories")
+    expect(written.retries).toBe(0)
+    expect(tracked.peak(), "transact").toBe(1)
+
+    tracked.reset()
+    const applied = await apply(
+      store,
+      written.oid,
+      [
+        { kind: "put", path: notePath(4), content: "four\n", expect: expects[0] as Oid },
+        { kind: "rm", path: notePath(5), expect: expects[1] as Oid },
+        { kind: "mv", from: notePath(6), to: "notes/moved/six.md", expect: expects[2] as Oid },
+      ],
+      "apply three edits",
+    )
+    expect(applied.retries).toBe(0)
+    expect(tracked.peak(), "apply").toBe(1)
+    expect(await store.at(applied.oid).get("notes/moved/six.md")).toBe("note 6\n")
+  })
+})
+
 describe("the shell backend on a 2,000-file tree", () => {
   let traceDir: string | undefined
   afterEach(async () => {
