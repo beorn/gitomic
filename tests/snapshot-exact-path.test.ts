@@ -98,16 +98,22 @@ async function rows(context: Context): Promise<void> {
   expect(recorded.treeCalls).toEqual([])
 
   // The three-file fixture under keys("pm/@i"): `pm/@i.md` and `pm/@ii/y.md` both startsWith it, while Git's
-  // pathspec `pm/@i` names only the directory — this is the contract pushing the prefix into Git would change.
-  // A get after that keys spawns nothing: the one listing answers the exact path too.
+  // pathspec `pm/@i` names only the directory. Every backend's readTree takes the string prefix, so keys lists that
+  // prefix alone (42107), and a get under it spawns nothing: the prefix's listing answers the exact path too.
   snapshot = context.fresh()
   recorded.reset()
   expect(await snapshot.keys("pm/@i")).toEqual(["pm/@i.md", "pm/@i/x.md", "pm/@ii/y.md"])
-  expect(recorded.treeCalls).toEqual([undefined])
+  expect(recorded.treeCalls).toEqual(["pm/@i"])
   expect(recorded.exactCalls).toEqual([])
   expect(await snapshot.get("pm/@i/x.md")).toBe("inner\n")
-  expect(recorded.treeCalls).toEqual([undefined])
+  expect(await snapshot.oid("pm/@ii/y.md")).toBe(oid("pm/@ii/y.md"))
+  expect(recorded.treeCalls).toEqual(["pm/@i"])
   expect(recorded.exactCalls).toEqual([])
+  // A path outside the listed prefix is its own scoped lookup, and a longer prefix inside it lists nothing again.
+  expect(await snapshot.oid("dir/inside.md")).toBe(oid("dir/inside.md"))
+  expect(await snapshot.keys("pm/@ii/")).toEqual(["pm/@ii/y.md"])
+  expect(recorded.treeCalls).toEqual(["pm/@i"])
+  expect(recorded.exactCalls).toEqual(["dir/inside.md"])
 
   // A keys after three gets takes the one full listing and no scoped child afterwards.
   snapshot = context.fresh()
@@ -226,6 +232,9 @@ describe.each(backends)("snapshot exact-path reads ($name)", ({ name, backend })
     await expect(snapshot.get("link")).rejects.toThrow(refusal)
     await expect(snapshot.oid("link")).rejects.toThrow(refusal)
     expect(recorded.treeCalls).toEqual([])
+    // A listing that does not reach the symlink stands; one that does is refused.
+    expect(await snapshot.keys("pm/")).toEqual(["pm/@i.md", "pm/@i/x.md", "pm/@ii/y.md"])
+    await expect(snapshot.keys("li")).rejects.toThrow(refusal)
     await expect(snapshot.keys()).rejects.toThrow(refusal)
   })
 })

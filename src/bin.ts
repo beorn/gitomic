@@ -211,7 +211,8 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
   try {
     return await inKeptSession(() => runOneCommand(argv, io))
   } catch (error) {
-    // Only a close that failed reaches here: runOneCommand answers every failure of the command itself.
+    // runOneCommand answers every failure of the command itself, and a kept process that cannot be closed is a
+    // warning beside the command's answer (inKeptSession): only an unexpected throw reaches here.
     return reportError(error, io.stderr ?? process.stderr)
   }
 }

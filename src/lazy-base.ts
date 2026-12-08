@@ -58,13 +58,14 @@ export function assertExposed(listing: TreeListing, paths: readonly string[]): v
  * The tree access of one Snapshot: ONE listing map that answers BOTH of a reader's questions, at the same commit
  * (27226 part 2, @cto 0f5c2039).
  *
- * `keys(prefix)` is the whole-listing question. It loads `readTree` once and keeps it, so the one listing answers
- * every later `keys` and every later exact path, and its `startsWith` contract is exactly what it always was.
+ * `keys(prefix)` is the listing question. It loads `readTree` of that string prefix once and keeps it ("" is the
+ * whole tree), so the listing answers every later `keys` and every exact path under that prefix, and its
+ * `startsWith` contract is exactly what it always was: every backend's `readTree` takes a string prefix (42107).
  *
  * `get`/`oid`/`has` are the exact-path question. Each distinct path costs ONE scoped lookup (`readTreeExact`, one
- * small `ls-tree` child on the shell backend) memoised into that same map, so a repeat costs nothing; a path the
- * tree does not hold is remembered as absent too. The exact lookup NEVER answers `keys`, and `keys` never assembles
- * from partial lookups — the map holds a subset of one whole listing, never a different tree.
+ * directory read on the shell backend's kept `cat-file`) memoised into that same map, so a repeat costs nothing; a
+ * path the tree does not hold is remembered as absent too. The exact lookup NEVER answers `keys`, and `keys` never
+ * assembles from partial lookups — the map holds a subset of one whole listing, never a different tree.
  *
  * The base that reads VALUES is the ordinary LazyBase over that same live map, so the blob memo, the batching and
  * the read-error wrapping are the one implementation, not a second. Each verb validates the paths it exposes with
@@ -74,12 +75,10 @@ export function assertExposed(listing: TreeListing, paths: readonly string[]): v
 export type SnapshotBase = LazyBase & {
   /** Resolve the exact path through the one map; the first ask costs one scoped lookup, a repeat nothing. */
   resolveExact(path: string): Promise<void>
-  /** Load and keep the whole listing, so every later `keys` and every later exact path answers with no read. */
-  wholeListing(): Promise<void>
   /**
-   * Load every entry whose path starts with `prefix` (a string prefix, as `readTree` takes it) into the one map, so a
-   * `keys` under it and every exact path under it answer with no further read; a prefix nothing matches loads nothing
-   * (42107). A loaded prefix answers every longer prefix it starts.
+   * Load every entry whose path starts with `prefix` (a string prefix, as `readTree` takes it; "" is the whole tree)
+   * into the one map, so a `keys` under it and every exact path under it answer with no further read; a prefix
+   * nothing matches loads nothing (42107). A loaded prefix answers every longer prefix it starts.
    */
   listPrefix(prefix: string): Promise<void>
 }
@@ -96,10 +95,16 @@ export function createSnapshotBase(
   const exact = new Map<string, Promise<void>>()
   let whole: Promise<void> | undefined
   const loadWhole = (): Promise<void> => {
-    whole ??= (async () => {
+    if (whole !== undefined) return whole
+    const read = (async () => {
       for (const [path, entry] of await backend.readTree(repo, commit)) entries.set(path, entry)
     })()
-    return whole
+    whole = read
+    // A failed listing is not an answer: a later ask lists again.
+    read.catch(() => {
+      if (whole === read) whole = undefined
+    })
+    return read
   }
   // ONE in-flight scoped lookup per normalized path, held beside the answers it lands in. A path is marked
   // resolved only when its read lands, so concurrent first asks for the same path share the pending read instead
@@ -151,9 +156,6 @@ export function createSnapshotBase(
   }
   return {
     ...base,
-    async wholeListing() {
-      await loadWhole()
-    },
     async listPrefix(prefix) {
       await loadPrefix(prefix)
     },

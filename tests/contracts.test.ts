@@ -218,6 +218,32 @@ describe("public contract guards", () => {
     }
   })
 
+  test("a directory whose name ends in a carriage return is never read as the one without it (42107)", async () => {
+    // `cat-file --batch` strips a carriage return that ends a name, so `<commit>:foo\r` would answer with foo's tree.
+    const fixture = await createBareRepo()
+    try {
+      const store = await open({ repo: fixture.repo, ref: "main", writer: "worker" })
+      await store.transact(async (map) => {
+        map.set("foo/x.md", "plain")
+        map.set("foo/only-plain.md", "only under foo")
+        map.set("foo\r/x.md", "carriage return")
+      }, "add both directories")
+      const snapshot = store.at()
+      expect(await snapshot.get("foo\r/x.md")).toBe("carriage return")
+      expect(await snapshot.has("foo\r/only-plain.md")).toBe(false)
+      expect(await snapshot.keys("foo\r/")).toEqual(["foo\r/x.md"])
+      await store.transact(async (map) => {
+        expect(await map.get("foo\r/x.md")).toBe("carriage return")
+        expect(await map.keys("foo\r/")).toEqual(["foo\r/x.md"])
+        map.set("foo\r/x.md", "changed")
+      }, "change only the carriage-return directory")
+      expect(await store.at().get("foo\r/x.md")).toBe("changed")
+      expect(await store.at().get("foo/x.md")).toBe("plain")
+    } finally {
+      await fixture.cleanup()
+    }
+  })
+
   test("normalizes public paths and prefixes to NFC", async () => {
     const backend = createMemBackend()
     const store = await open({ repo: "normalized-paths", ref: "main", writer: "worker", backend })

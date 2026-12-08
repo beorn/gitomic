@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import childProcess, { type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import fs from "node:fs"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -118,9 +118,16 @@ export type BatchCheckOptions = Readonly<{
 export type ShellBackendOptions = {
   /** Opt into standard Git commit signing through the configured signer, under this required deadline. Unsigned by default. */
   signing?: { timeoutMs: number }
-  /** Default positive finite per-command limit for native Git commands without an explicit deadline. Snapshotted at construction; omitted by default. */
+  /**
+   * Default positive finite per-command limit for native Git commands without an explicit deadline. Snapshotted at
+   * construction; omitted by default. A request to a kept process (42107) is limited from when it is written to the
+   * process, after the requests ahead of it there; `absoluteDeadlineMs` bounds the wait as well.
+   */
   localTimeoutMs?: number
-  /** Positive finite performance.now() deadline in this process; caps every non-streaming command, reserving group teardown. */
+  /**
+   * Positive finite performance.now() deadline in this process; caps every non-streaming command, reserving group
+   * teardown. A kept request whose deadline passed while it waited is refused before it is written.
+   */
   absoluteDeadlineMs?: number
   /** Git executable used for every shell-backend command. A bare name resolves through `baseEnv`'s PATH. Defaults to `git`. */
   gitExecutable?: string
@@ -161,10 +168,12 @@ export type ShellBackendOptions = {
    */
   onWriteCommit?: (stats: WriteCommitStats) => void
   /**
-   * Milliseconds a kept Git process may sit idle before it is closed. A backend keeps one `cat-file --batch`,
-   * `hash-object --stdin-paths` (blobs and commits), `mktree --batch` and `update-ref --stdin` open per repository,
-   * started on first use, so a transaction starts no process once they are warm. An idle one never keeps the host
-   * alive: when the host exits, Git ends on stdin's EOF. Defaults to 30 000.
+   * Milliseconds a kept Git process may sit idle before it is closed. One `cat-file --batch`, `hash-object
+   * --stdin-paths` (blobs and commits), `mktree --batch` and `update-ref --stdin` is kept open per repository, started
+   * on first use, so a transaction starts no process once they are warm. Every backend this host process makes with
+   * the same Git executable, lifetime, SIGTERM handling, idle close and environment (`baseEnv`, else the host's
+   * environment when the backend was made) shares that one set. An idle one never keeps the host alive: when the
+   * host exits, Git ends on stdin's EOF. Defaults to 30 000.
    */
   keptIdleMs?: number
 }
@@ -210,7 +219,10 @@ export function createShellBackend(options: ShellBackendOptions = {}): GitomicBa
 
 export function createShellRuntime(options: ShellBackendOptions = {}): {
   backend: GitomicBackend
-  /** End every kept Git process this backend started, once the requests already sent to them are answered. */
+  /**
+   * End the kept Git processes of this backend's configuration, which every backend made with the same options
+   * shares (see `keptIdleMs`), once the requests already sent to them are answered; a later request starts them again.
+   */
   close(): Promise<void>
   resolveGitDir(repo: string): Promise<string>
   refStorage(repo: string): Promise<"files" | "native">
@@ -243,14 +255,15 @@ export function createShellRuntime(options: ShellBackendOptions = {}): {
   const resolveGitDir = createGitDirResolver(baseEnv)
   const refStorages = new Map<string, Promise<"files" | "native">>()
   const objectFormats = new Map<string, Promise<"sha1" | "sha256">>()
+  // Kept processes run with the environment this backend was made with, and every backend made with the same one and
+  // the same Git executable, lifetime, SIGTERM handling and idle close shares them (42107): one set per repository.
   const kept = new KeptProcesses({
     executable,
     lifetime,
     sigterm,
-    baseEnv,
+    baseEnv: baseEnv ?? definedEnvironment(process.env),
     idleMs: normalizeTimeoutMs(options.keptIdleMs ?? DEFAULT_KEPT_IDLE_MS, "keptIdleMs"),
   })
-  keptSessions.getStore()?.add(kept)
   const genesisByGitDir = new Map<string, Promise<Oid>>()
   const candidateTrees = new WeakMap<object, { gitdir: string; input: CommitInput; tree: CommitTree }>()
   const refStorage = async (repo: string): Promise<"files" | "native"> =>
@@ -867,11 +880,15 @@ type KeptSettings = {
   readonly executable: string
   readonly lifetime: Lifetime
   readonly sigterm: "forward" | "drain"
-  readonly baseEnv: NodeJS.ProcessEnv | undefined
+  /** What a kept process runs with: the backend's baseEnv, or the host's environment when the backend was made. */
+  readonly baseEnv: NodeJS.ProcessEnv
   readonly idleMs: number
 }
 
 type ShellRuntimeState = NonNullable<ReturnType<typeof shellRuntime.getStore>>
+
+/** What a kept request writes: the bytes, or a function that gives them when the request's turn begins. */
+type KeptInput = string | Buffer | (() => string | Buffer)
 
 /** One started kept process and what it has said; a request reads only from the process it was written to. */
 class KeptProcess {
@@ -1051,36 +1068,51 @@ class KeptProcess {
 class KeptGit {
   #process: KeptProcess | undefined
   #tail: Promise<unknown> = Promise.resolve()
+  /** Requests and closes queued or running; with none and no process, this command leaves the table. */
+  #pending = 0
   #idle: ReturnType<typeof setTimeout> | undefined
   readonly #args: string[]
   readonly #label: string
   readonly #settings: KeptSettings
+  readonly #vacant: () => void
 
-  constructor(gitdir: string, command: KeptCommand, settings: KeptSettings) {
+  constructor(gitdir: string, command: KeptCommand, settings: KeptSettings, vacant: () => void) {
     this.#settings = settings
+    this.#vacant = vacant
     this.#args = gitArgs(gitdir, KEPT_COMMANDS[command])
     this.#label = describeGitCommand(settings.executable, this.#args)
   }
 
-  request<T>(input: string | Buffer, read: (answer: KeptAnswer) => Promise<T>): Promise<T> {
+  /** One request: `input` (or what it gives when its turn begins) is written, and `read` reads its answer. */
+  request<T>(input: KeptInput, read: (answer: KeptAnswer) => Promise<T>): Promise<T> {
     const runtime = shellRuntime.getStore()
-    const turn = this.#tail.then(() => this.#serve(runtime, input, read))
-    this.#tail = turn.then(noRelease, noRelease)
-    return turn
+    return this.#turn(() => this.#serve(runtime, input, read))
   }
 
   /** End the process once the requests before this call are answered. */
   close(): Promise<void> {
-    const turn = this.#tail.then(() => this.#close())
-    this.#tail = turn.then(noRelease, noRelease)
+    return this.#turn(() => this.#close())
+  }
+
+  /** `work` after every turn queued before it. Once no turn is left and no process runs, the command is vacant. */
+  #turn<T>(work: () => Promise<T>): Promise<T> {
+    this.#pending += 1
+    const turn = this.#tail.then(work)
+    const settled = (): void => {
+      this.#pending -= 1
+      if (this.#pending === 0 && this.#process === undefined) this.#vacant()
+    }
+    this.#tail = turn.then(settled, settled)
     return turn
   }
 
   #serve<T>(
     runtime: ShellRuntimeState | undefined,
-    input: string | Buffer,
+    input: KeptInput,
     read: (answer: KeptAnswer) => Promise<T>,
   ): Promise<T> {
+    // Taken as the turn begins, before any refusal, so a request others join is closed to them from here on.
+    const bytes = typeof input === "function" ? input() : input
     const { executable, sigterm, idleMs } = this.#settings
     // The caller's deadline first: one already spent refuses the request before it touches the process.
     let timeoutMs = runtime?.localTimeoutMs
@@ -1170,13 +1202,13 @@ class KeptGit {
           )
         }, timeoutMs)
       }
-      kept.child.stdin.write(input)
+      kept.child.stdin.write(bytes)
     })
   }
 
   #start(runtime: ShellRuntimeState | undefined): KeptProcess {
     const { executable, lifetime, sigterm, baseEnv } = this.#settings
-    const env = { ...(baseEnv ?? process.env), GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" }
+    const env = { ...baseEnv, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" }
     const { child, group, release } = spawnOwned(executable, this.#args, env, lifetime, true, sigterm)
     // A kept process's group is held for host signals only while a request is in it (#serve).
     release()
@@ -1227,55 +1259,71 @@ function warnKeptProcess(error: unknown): void {
   )
 }
 
-/** The kept processes of every shell backend made while one {@link inKeptSession} call runs. */
-const keptSessions = new AsyncLocalStorage<Set<KeptProcesses>>()
+/** The kept commands, by their key in {@link keptGits}, that the operations of one {@link inKeptSession} call used. */
+const keptSessions = new AsyncLocalStorage<Set<string>>()
 
 /**
- * Run `call` as one session (42107, @cto): the kept Git processes of every shell backend made inside it are closed
- * when it settles, before its result is returned or its error rethrown, so a one-shot command leaves no Git process
- * behind it. A close that fails is the call's failure; when the call has already failed it is reported as a warning
- * beside that failure, never dropped. A long-lived host keeps its backends and closes each runtime itself instead.
+ * Run `call` as one session (42107, @cto): every kept Git process an operation inside it used is closed when it
+ * settles, before its result is returned or its error rethrown, so a one-shot command leaves no Git process behind
+ * it. A close that fails never replaces the call's own outcome, which already happened: it is reported as a
+ * `GITOMIC_KEPT_PROCESS` warning beside the call's value or error. A long-lived host leaves its kept processes to
+ * their idle close instead.
  */
 export async function inKeptSession<T>(call: () => Promise<T>): Promise<T> {
-  const made = new Set<KeptProcesses>()
-  let outcome: { readonly value: T } | { readonly error: unknown }
+  const used = new Set<string>()
   try {
-    outcome = { value: await keptSessions.run(made, call) }
-  } catch (error) {
-    outcome = { error }
+    return await keptSessions.run(used, call)
+  } finally {
+    const closing = await Promise.allSettled(
+      [...used].flatMap((key) => {
+        const kept = keptGits.get(key)
+        return kept === undefined ? [] : [kept.close()]
+      }),
+    )
+    for (const settled of closing) if (settled.status === "rejected") warnKeptProcess(settled.reason)
   }
-  const closing = await Promise.allSettled([...made].map((kept) => kept.close()))
-  const failures = closing.flatMap((settled) => (settled.status === "rejected" ? [settled.reason as unknown] : []))
-  if ("error" in outcome) {
-    for (const failure of failures) warnKeptProcess(failure)
-    throw outcome.error
-  }
-  if (failures.length === 1) throw failures[0]
-  if (failures.length > 1) throw new AggregateError(failures, "gitomic could not close this call's kept Git processes")
-  return outcome.value
 }
 
-/** Every kept process one shell backend owns, by repository and command. */
+/**
+ * Every kept Git command of this host process, ONE per configuration, command and repository (42107, @cto: one set
+ * per repository): a host that makes a backend per call still runs one set. A command leaves the table once it is
+ * vacant (closed, retired or ended, with nothing queued), and the next request on it starts it afresh.
+ */
+const keptGits = new Map<string, KeptGit>()
+
+/**
+ * A configuration's share of {@link keptGits}: the Git executable, lifetime, SIGTERM handling, idle close and
+ * environment its processes run with. Every shell backend made with the same ones uses the same processes.
+ */
 class KeptProcesses {
-  readonly #kept = new Map<string, KeptGit>()
   readonly #settings: KeptSettings
+  readonly #configuration: string
 
   constructor(settings: KeptSettings) {
     this.#settings = settings
+    // The environment enters by its digest, never as text: it can hold credentials.
+    const environment = Object.entries(settings.baseEnv).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    this.#configuration = createHash("sha256")
+      .update(JSON.stringify([settings.executable, settings.lifetime, settings.sigterm, settings.idleMs, environment]))
+      .digest("hex")
   }
 
   get(gitdir: string, command: KeptCommand): KeptGit {
-    const key = `${command}\0${gitdir}`
-    let kept = this.#kept.get(key)
-    if (kept === undefined) {
-      kept = new KeptGit(gitdir, command, this.#settings)
-      this.#kept.set(key, kept)
-    }
-    return kept
+    const key = `${this.#configuration}\0${command}\0${gitdir}`
+    keptSessions.getStore()?.add(key)
+    const kept = keptGits.get(key)
+    if (kept !== undefined) return kept
+    const made: KeptGit = new KeptGit(gitdir, command, this.#settings, () => {
+      if (keptGits.get(key) === made) keptGits.delete(key)
+    })
+    keptGits.set(key, made)
+    return made
   }
 
+  /** End this configuration's kept processes, once the requests already sent to them are answered. */
   async close(): Promise<void> {
-    await Promise.all([...this.#kept.values()].map((kept) => kept.close()))
+    const mine = `${this.#configuration}\0`
+    await Promise.all([...keptGits].flatMap(([key, kept]) => (key.startsWith(mine) ? [kept.close()] : [])))
   }
 }
 
@@ -1294,33 +1342,119 @@ function keptGit(repo: string, command: KeptCommand): KeptGit {
 /** A `cat-file --batch` object: its id, type and bytes. */
 type CatObject = { readonly oid: Oid; readonly type: string; readonly body: Buffer }
 
-/** One `cat-file --batch` request: each name's object, or `undefined` where Git answers that it is missing. */
+/** Names asked of one kept reader per request at most, unless one ask alone holds more. */
+const KEPT_NAMES_PER_REQUEST = 1_024
+
+/** A kept reader's open request: the names asked of it since its last request began, each once. */
+type OpenAsk = {
+  readonly names: string[]
+  readonly at: Map<string, number>
+  /** The limits it is served under: an ask joins it only under the same, so none waits past its own deadline. */
+  readonly localTimeoutMs: number | undefined
+  readonly absoluteDeadlineMs: number | undefined
+  readonly answers: Promise<(CatObject | undefined)[]>
+}
+
+/**
+ * A name Git resolves without a ref: an object id, alone or followed by a path in its tree. Git answers one with its
+ * object, `missing` or `submodule` and never refuses it, so asks of such names can share a request. Any other name
+ * (a ref, as `head` reads) is asked in a request of its own: a name Git refuses fails only the caller that asked it.
+ */
+const SHAREABLE_NAME = /^(?:[0-9a-f]{40}|[0-9a-f]{64})(?::|$)/
+
+/**
+ * The open request of each kept reader. Asks made while the reader is busy join it and go out together as its next
+ * request (42107), so a write that looks up a thousand paths at once costs a few requests, not a thousand. It closes
+ * to new asks when its turn begins, or when it holds {@link KEPT_NAMES_PER_REQUEST} names.
+ */
+const openAsks = new WeakMap<KeptGit, OpenAsk>()
+
+function openAsk(reader: KeptGit, runtime: ShellRuntimeState | undefined): OpenAsk {
+  const names: string[] = []
+  const ask: OpenAsk = {
+    names,
+    at: new Map(),
+    localTimeoutMs: runtime?.localTimeoutMs,
+    absoluteDeadlineMs: runtime?.absoluteDeadlineMs,
+    answers: reader.request(
+      () => {
+        if (openAsks.get(reader) === ask) openAsks.delete(reader)
+        return `${names.join("\n")}\n`
+      },
+      (answer) => readCatObjects(answer, names),
+    ),
+  }
+  openAsks.set(reader, ask)
+  return ask
+}
+
+/** Each name's `cat-file --batch` object, or `undefined` where Git answers that it is missing. */
 async function catObjects(repo: string, names: readonly string[]): Promise<(CatObject | undefined)[]> {
   if (names.length === 0) return []
   for (const name of names) {
     if (/[\n\0]/.test(name)) throw new TypeError(`a Git object name holds no newline or NUL: ${JSON.stringify(name)}`)
   }
-  return keptGit(repo, "read").request(`${names.join("\n")}\n`, async (answer) => {
-    const objects: (CatObject | undefined)[] = []
-    for (const name of names) {
-      const header = (await answer.line()).toString("utf8")
-      // A name Git resolves through a tree to a gitlink is answered by the gitlink's id: `submodule` from a current Git,
-      // `missing` from one that looks the commit up and does not hold it. Either way no object is read there.
-      if (header === `${name} missing` || /^(?:[0-9a-f]{40}|[0-9a-f]{64}) (?:missing|submodule)$/.test(header)) {
-        objects.push(undefined)
-        continue
-      }
-      const match = /^([0-9a-f]{40}|[0-9a-f]{64}) ([a-z]+) ([0-9]+)$/.exec(header)
-      if (match === null) {
-        throw new Error(`git cat-file --batch answered ${JSON.stringify(header)} for ${JSON.stringify(name)}`)
-      }
-      const size = Number(match[3])
-      const body = await answer.bytes(size + 1)
-      if (body[size] !== 0x0a) throw new Error(`git cat-file --batch returned a malformed object for ${name}`)
-      objects.push({ oid: match[1] as Oid, type: match[2] as string, body: body.subarray(0, size) })
+  const reader = keptGit(repo, "read")
+  if (!names.every((name) => SHAREABLE_NAME.test(name))) {
+    return reader.request(`${names.join("\n")}\n`, (answer) => readCatObjects(answer, names))
+  }
+  const runtime = shellRuntime.getStore()
+  const open = openAsks.get(reader)
+  const ask =
+    open !== undefined &&
+    open.localTimeoutMs === runtime?.localTimeoutMs &&
+    open.absoluteDeadlineMs === runtime?.absoluteDeadlineMs &&
+    open.names.length + names.length <= KEPT_NAMES_PER_REQUEST
+      ? open
+      : openAsk(reader, runtime)
+  const positions = names.map((name) => {
+    let at = ask.at.get(name)
+    if (at === undefined) {
+      at = ask.names.length
+      ask.names.push(name)
+      ask.at.set(name, at)
     }
-    return objects
+    return at
   })
+  const objects = await ask.answers
+  return positions.map((at) => objects[at])
+}
+
+/** The answers to `names`, in order, from one `cat-file --batch` request. */
+async function readCatObjects(answer: KeptAnswer, names: readonly string[]): Promise<(CatObject | undefined)[]> {
+  const objects: (CatObject | undefined)[] = []
+  for (const name of names) {
+    const header = (await answer.line()).toString("utf8")
+    // A name Git resolves through a tree to a gitlink is answered by the gitlink's id: `submodule` from a current Git,
+    // `missing` from one that looks the commit up and does not hold it. Either way no object is read there.
+    if (header === `${name} missing` || /^(?:[0-9a-f]{40}|[0-9a-f]{64}) (?:missing|submodule)$/.test(header)) {
+      objects.push(undefined)
+      continue
+    }
+    const match = /^([0-9a-f]{40}|[0-9a-f]{64}) ([a-z]+) ([0-9]+)$/.exec(header)
+    if (match === null) {
+      throw new Error(`git cat-file --batch answered ${JSON.stringify(header)} for ${JSON.stringify(name)}`)
+    }
+    const size = Number(match[3])
+    const body = await answer.bytes(size + 1)
+    if (body[size] !== 0x0a) throw new Error(`git cat-file --batch returned a malformed object for ${name}`)
+    objects.push({ oid: match[1] as Oid, type: match[2] as string, body: body.subarray(0, size) })
+  }
+  return objects
+}
+
+/** Each tree object's entries by raw name, parsed once however many lookups share the object (42107). */
+const treeIndexes = new WeakMap<CatObject, Map<string, RawTreeEntry>>()
+
+/** The entry named `name` (raw bytes) in the tree object `tree`, or `undefined`. */
+function treeEntry(tree: CatObject, name: Buffer): RawTreeEntry | undefined {
+  let index = treeIndexes.get(tree)
+  if (index === undefined) {
+    // latin1 maps each byte to one character, so equal keys are equal bytes.
+    index = new Map(parseTree(tree.oid, tree.body).map((entry) => [entry.name.toString("latin1"), entry]))
+    treeIndexes.set(tree, index)
+  }
+  return index.get(name.toString("latin1"))
 }
 
 /** `name` read as an object of `type`, refused by name when it is missing or another type. */
@@ -1430,7 +1564,11 @@ async function refTransaction(repo: string, commands: readonly string[]): Promis
 }
 
 function snapshotEnvironment(source: Readonly<NodeJS.ProcessEnv> | undefined): NodeJS.ProcessEnv | undefined {
-  if (source === undefined) return undefined
+  return source === undefined ? undefined : definedEnvironment(source)
+}
+
+/** A copy of `source`'s defined entries. */
+function definedEnvironment(source: Readonly<NodeJS.ProcessEnv>): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(source).filter((entry): entry is [string, string] => entry[1] !== undefined))
 }
 
@@ -1776,7 +1914,7 @@ async function readTreeExact(repo: string, commit: Oid, path: string): Promise<T
   const name = Buffer.from(normalized.slice(cut + 1), "utf8")
   const directory = await readDirectory(repo, commit, cut < 0 ? "" : normalized.slice(0, cut))
   if (directory === undefined) return undefined
-  const entry = parseTree(directory.oid, directory.body).find((candidate) => candidate.name.equals(name))
+  const entry = treeEntry(directory, name)
   // A tree entry is not a listing member (`readTree` recurses trees away), so a directory answers "no blob here".
   if (entry === undefined || entry.type === "tree") return undefined
   return { oid: entry.oid, mode: assertTreeEntryMode(entry.mode, normalized, commit) }
@@ -1786,12 +1924,13 @@ async function readTreeExact(repo: string, commit: Oid, path: string): Promise<T
  * The tree object at `directory` ("" for the root) of `commit`, read on the kept `cat-file`, or `undefined` when the
  * commit's tree holds no directory there. Git resolves `<commit>:<directory>` by its literal bytes, so a directory is
  * one request, read beside the commit so that a missing commit is refused by name, never answered as a missing path.
- * `cat-file --batch` takes one name per line and a Git path may hold a newline, so the directory is named only up to
- * its first component that holds one; from there it is walked down by entry oid, one request a level.
+ * `cat-file --batch` takes one name per line, and Git strips a carriage return that ends one (`foo\r` answers with
+ * `foo`'s tree, Git 2.56), so the directory is named only up to its first component that holds a newline or ends in
+ * a carriage return; from there it is walked down by entry oid, one request a level.
  */
 async function readDirectory(repo: string, commit: Oid, directory: string): Promise<CatObject | undefined> {
   const components = directory === "" ? [] : directory.split("/")
-  const unnamed = components.findIndex((component) => component.includes("\n"))
+  const unnamed = components.findIndex((component) => component.includes("\n") || component.endsWith("\r"))
   const named = unnamed < 0 ? components.length : unnamed
   const [held, start] = await catObjects(repo, [commit, `${commit}:${components.slice(0, named).join("/")}`])
   if (held === undefined) throw new Error(`git cat-file --batch: commit ${commit} is missing from the repository`)
@@ -1799,7 +1938,7 @@ async function readDirectory(repo: string, commit: Oid, directory: string): Prom
   for (const component of components.slice(named)) {
     if (tree === undefined || tree.type !== "tree") return undefined
     const name = Buffer.from(component, "utf8")
-    const entry = parseTree(tree.oid, tree.body).find((candidate) => candidate.name.equals(name))
+    const entry = treeEntry(tree, name)
     if (entry === undefined || entry.type !== "tree") return undefined
     const [object] = await catObjects(repo, [entry.oid])
     if (object === undefined || object.type !== "tree") {
@@ -2151,7 +2290,7 @@ function emptyTreeOid(like: Oid): Oid {
 
 /**
  * The tree `changes` make of `parentTree`, rebuilding only the directories they touch (27155). Each touched directory
- * is listed top-down (`ls-tree -z` of its tree id, one level at a time), its entries replaced, and the new trees are
+ * is read top-down (its tree object on the kept `cat-file`, one request a level), its entries replaced, and the new trees are
  * written bottom-up (`mktree -z --batch`, one git child per depth). Git writes and orders every object, so the id is the
  * one `read-tree`/`update-index`/`write-tree` gave a real tree, without loading the parent's whole tree into an
  * index. Measured on a 30,484-path tree, whole writeCommit, one path: 108 ms became 37 ms (2026-10-14).

@@ -292,8 +292,8 @@ export type GitomicBackend = {
   readTree(repo: string, commit: Oid, prefix?: string): Promise<TreeListing>
   /**
    * Resolve ONE exact path in `commit`'s tree — a scoped lookup, not a listing:
-   * the backend runs `git ls-tree -z --full-tree <commit> -- <path>` (or its
-   * equivalent) and answers that path's entry, or `undefined` when the tree
+   * the shell backend reads the path's directory tree object on its kept
+   * `cat-file` (42107) and answers that path's entry, or `undefined` when the tree
    * holds no entry there. A directory answers `undefined` too: a listing recurses
    * trees away, so a tree entry is not a member of the listing vocabulary, and a
    * caller asking `has`/`oid`/`get` for a directory is asking a question whose

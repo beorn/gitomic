@@ -971,9 +971,9 @@ function makeSnapshot(
     async keys(prefix = "") {
       const normalized = normalizePrefix(prefix)
       const base = await root
-      // A JS string prefix, exactly as readTree filtered before it: loading the whole listing is what keeps that
-      // contract, where pushing the prefix to Git would return only the pathspec's own answer (27226 part 2).
-      await base.wholeListing()
+      // A JS string prefix, as every backend's readTree takes it: "a/b" lists "a/bc" too (27226 part 2). Only that
+      // part of the tree is listed, as a transaction's keys does (42107).
+      await base.listPrefix(normalized)
       const exposed = [...base.listing.keys()].filter((path) => path.startsWith(normalized))
       assertExposed(base.listing, exposed)
       // Returned keys can be listing slices; callers retaining them beyond this snapshot must copy them.
@@ -1026,8 +1026,14 @@ async function settleWrite(base: SnapshotBase, changes: ReadonlyMap<string, Blob
   await Promise.all([...changes.keys(), ...ancestors].map((path) => base.resolveExact(path)))
   // A path the base holds as a file has nothing under it; only an added path it does not hold may name its directory.
   await Promise.all(added.filter((path) => !base.has(path)).map((path) => base.listPrefix(`${path}/`)))
-  const below = added.map((path) => `${path}/`)
-  const under = [...base.listing.keys()].filter((path) => below.some((prefix) => path.startsWith(prefix)))
+  // A listed path is under an added one when one of its directories is added: linear in the listing.
+  const adding = new Set(added)
+  const under = [...base.listing.keys()].filter((path) => {
+    for (let cut = path.indexOf("/"); cut >= 0; cut = path.indexOf("/", cut + 1)) {
+      if (adding.has(path.slice(0, cut))) return true
+    }
+    return false
+  })
   assertExposed(
     base.listing,
     [...changes.keys(), ...ancestors, ...under].filter((path) => base.has(path)),

@@ -18,8 +18,8 @@ import { fileURLToPath } from "node:url"
 import { afterEach, describe, expect, test, vi } from "vitest"
 
 import { main } from "../src/bin.js"
-import { GitProcessEnded } from "../src/index.js"
-import { createShellRuntime, parseRefLockFailures } from "../src/shell.js"
+import { GitProcessEnded, open } from "../src/index.js"
+import { createShellBackend, createShellRuntime, inKeptSession, parseRefLockFailures } from "../src/shell.js"
 import { createBareRepo, git } from "./helpers/git.js"
 
 const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()
@@ -81,6 +81,19 @@ function watchSpawns(): (...words: string[]) => Spawned[] {
     return child
   }) as typeof spawn)
   return (...words) => seen.filter(({ child }) => words.every((word) => child.spawnargs.includes(word)))
+}
+
+/** How many times `child`'s stdin is written from now on: one write is one kept request. */
+function countWrites(child: ChildProcess): () => number {
+  const stdin = child.stdin
+  if (stdin === null) throw new Error("the kept process has no stdin")
+  let writes = 0
+  const write = stdin.write.bind(stdin) as (...args: unknown[]) => boolean
+  stdin.write = ((...args: unknown[]) => {
+    writes += 1
+    return write(...args)
+  }) as typeof stdin.write
+  return () => writes
 }
 
 async function within<T>(promise: Promise<T>, what: string, ms = 15_000): Promise<T> {
@@ -294,6 +307,119 @@ describe("kept Git processes (42107)", () => {
     const pid = Number(reader!.split(" ")[0])
     await until(() => !running(pid), `the end of kept reader ${pid} after its host exited`)
   }, 90_000)
+
+  test("backends made with the same options share one kept set per repository; other options get their own", async () => {
+    const fixture = await store()
+    const spawned = watchSpawns()
+    const shared = runtimeFor()
+    for (let made = 0; made < 20; made += 1) {
+      expect(await createShellBackend().head(fixture.repo, "refs/heads/main")).toBe(fixture.initial)
+    }
+    expect(await shared.backend.head(fixture.repo, "refs/heads/main")).toBe(fixture.initial)
+    expect(spawned("cat-file", "--batch"), "twenty-one backends, one kept reader").toHaveLength(1)
+
+    const other = runtimeFor({ keptIdleMs: 60_000 })
+    expect(await other.backend.head(fixture.repo, "refs/heads/main")).toBe(fixture.initial)
+    expect(spawned("cat-file", "--batch"), "another idle close is another set").toHaveLength(2)
+  })
+
+  test("lookups made together share kept requests: a 600-path write asks the kept reader a few times", async () => {
+    const fixture = await store()
+    const spawned = watchSpawns()
+    const runtime = runtimeFor()
+    const files = await open({ repo: fixture.repo, ref: "main", writer: "kept-asks", backend: runtime.backend })
+    await files.transact(async (map) => {
+      for (let n = 0; n < 300; n += 1) map.set(`seed/n${n}.md`, `${n}\n`)
+    }, "seed 300 files")
+    const readers = spawned("cat-file", "--batch")
+    expect(readers, "one kept reader").toHaveLength(1)
+    const requests = countWrites(readers[0]!.child)
+    const written = await files.transact(async (map) => {
+      for (let n = 0; n < 300; n += 1) {
+        map.set(`seed/n${n}.md`, `changed ${n}\n`)
+        map.set(`added/a${n}.md`, `${n}\n`)
+      }
+    }, "change 300 files and add 300")
+    expect(requests(), "kept reader requests for one 600-path write").toBeLessThanOrEqual(16)
+    expect(spawned("cat-file", "--batch"), "still one kept reader").toHaveLength(1)
+    expect(await git(fixture.repo, "show", `${written.oid}:seed/n299.md`)).toBe("changed 299")
+    expect(await git(fixture.repo, "show", `${written.oid}:added/a0.md`)).toBe("0")
+  })
+
+  test("a ref name Git refuses fails only its own caller, never a lookup asked beside it", async () => {
+    const fixture = await store()
+    // A reader that answers like Git one name at a time, so a request of many names keeps it busy, and that ends as
+    // Git ends when a name makes Git exit (`main@{upstream}` in a store with no upstream exits 128).
+    const wrapper = writeWrapper(scratch(), [
+      'case " $* " in',
+      '*" cat-file --batch "*)',
+      "  while IFS= read -r name; do",
+      `    printf '%s\\n' "$name" | '${realGit}' "$@" || exit $?`,
+      "  done ;;",
+      "esac",
+      `exec '${realGit}' "$@"`,
+    ])
+    const runtime = runtimeFor({ gitExecutable: wrapper })
+    const files = await open({ repo: fixture.repo, ref: "main", writer: "kept-refused", backend: runtime.backend })
+    const seeded = await files.transact(async (map) => {
+      for (let n = 0; n < 40; n += 1) map.set(`seed/n${n}.md`, `${n}\n`)
+    }, "seed 40 files")
+    const oids = [...(await runtime.backend.readTree(fixture.repo, seeded.oid)).values()].map(({ oid }) => oid)
+    // The first request keeps the reader busy; the two asked while it is would share the next one if they could.
+    const [busy, refused, exact] = await Promise.allSettled([
+      runtime.backend.readBlobs(fixture.repo, oids),
+      runtime.backend.head(fixture.repo, "main@{upstream}"),
+      runtime.backend.readTreeExact(fixture.repo, seeded.oid, "seed/n7.md"),
+    ])
+    expect(busy.status).toBe("fulfilled")
+    expect(refused.status, "the refused name fails its caller").toBe("rejected")
+    expect(exact, "the lookup asked beside it is answered").toMatchObject({
+      status: "fulfilled",
+      value: { mode: "100644", oid: await git(fixture.repo, "rev-parse", `${seeded.oid}:seed/n7.md`) },
+    })
+  }, 30_000)
+
+  test("a kept process that cannot be closed is a warning beside the session's own answer", async () => {
+    const fixture = await store()
+    const dir = scratch()
+    // A reader that answers like Git, then outlives its stdin's EOF and ignores SIGTERM.
+    const wrapper = writeWrapper(dir, [
+      'case " $* " in',
+      '*" cat-file --batch "*)',
+      "  trap '' TERM",
+      "  while IFS= read -r name; do",
+      `    printf '%s\\n' "$name" | '${realGit}' "$@" || exit $?`,
+      "  done",
+      "  while :; do sleep 1; done ;;",
+      "esac",
+      `exec '${realGit}' "$@"`,
+    ])
+    const spawned = watchSpawns()
+    const warnings: string[] = []
+    vi.spyOn(process, "emitWarning").mockImplementation(((warning: string | Error) => {
+      warnings.push(String(warning))
+    }) as typeof process.emitWarning)
+    // A stop signal the OS refuses, as Node reports EPERM: the close then fails by name.
+    const kill = process.kill.bind(process)
+    const refused = vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: string | number) => {
+      if (signal === "SIGTERM" || signal === "SIGKILL") {
+        throw Object.assign(new Error("kill EPERM (simulated)"), { code: "EPERM" })
+      }
+      return kill(pid, signal)
+    }) as typeof process.kill)
+    try {
+      const head = await inKeptSession(() =>
+        createShellBackend({ gitExecutable: wrapper }).head(fixture.repo, "refs/heads/main"),
+      )
+      expect(head, "the session answers with the call's own value").toBe(fixture.initial)
+      expect(warnings.join("\n")).toMatch(/could not stop a kept Git process: kill EPERM \(simulated\)/)
+      expect(spawned("cat-file", "--batch")[0]?.child.exitCode, "the reader outlived its close").toBeNull()
+    } finally {
+      refused.mockRestore()
+      const pid = spawned("cat-file", "--batch")[0]?.child.pid
+      if (pid !== undefined) process.kill(-pid, "SIGKILL")
+    }
+  }, 30_000)
 
   test("one gitomic command closes the kept processes it started before it answers", async () => {
     const fixture = await store()

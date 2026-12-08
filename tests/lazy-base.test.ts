@@ -536,10 +536,11 @@ describe("the base is strict on shape and mode where a write touches it, and on 
             label,
           ).rejects.toThrow(refusal)
         }
-        // An apply edit path is exposed before its value is prefetched: refused by mode, and nothing is read as a blob.
-        await expect(apply(store, committed.oid, [{ kind: "rm", path: "vendor" }], "rm the gitlink")).rejects.toThrow(
-          /mode 160000/,
-        )
+        // An apply edit path is exposed before its value is prefetched: refused by mode even with the gitlink's own id
+        // as its anchor, and nothing is read as a blob.
+        await expect(
+          apply(store, committed.oid, [{ kind: "rm", path: "vendor", expect: "a".repeat(40) }], "rm the gitlink"),
+        ).rejects.toThrow(/mode 160000/)
         expect(recorded.blobCalls).toEqual([])
         expect(await store.head()).toBe(committed.oid)
       } finally {
@@ -757,7 +758,8 @@ describe("a snapshot reads its tree ONCE, however many paths it names (27226)", 
       const store = await open({ repo: fixture.repo, ref: "main", writer: "worker", backend: recorded.backend })
       const snapshot = store.at(tip)
 
-      // A read that does not expose the symlink or the gitlink is served from the one listing.
+      // A read that does not expose the symlink or the gitlink never reads them: an exact path is one scoped lookup,
+      // and keys("one") lists only that prefix (42107).
       await expect(snapshot.get("one.md")).resolves.toBe("# note\n")
       await expect(snapshot.has("one.md")).resolves.toBe(true)
       await expect(snapshot.keys("one")).resolves.toEqual(["one.md"])
@@ -768,7 +770,9 @@ describe("a snapshot reads its tree ONCE, however many paths it names (27226)", 
       await expect(snapshot.keys()).rejects.toThrow(/unsupported Git tree mode 120000/)
 
       expect(recorded.blobCalls.flat()).not.toContain(linkOid)
-      expect(recorded.treeCalls).toEqual([tip])
+      // Two listings of the one commit: the "one" prefix, then the whole tree that keys() asks for.
+      expect(recorded.treeCalls).toEqual([tip, tip])
+      expect(recorded.treePrefixes).toEqual(["one", undefined])
     } finally {
       await fixture.cleanup()
     }
