@@ -18,11 +18,11 @@ const AsyncFunction = Object.getPrototypeOf(async () => undefined).constructor a
 ) => (...values: unknown[]) => Promise<unknown>
 
 async function readmeExample(containing: string): Promise<string> {
-  const readme = await readFile(new URL("../README.md", import.meta.url), "utf8")
+  const readme = await readFile(new URL("../docs/reference.md", import.meta.url), "utf8")
   const blocks = [...readme.matchAll(/```ts\n([\s\S]*?)\n```/g)].map((match) => match[1] ?? "")
   const block = blocks.find((candidate) => candidate.includes(containing))
   if (block === undefined) {
-    throw new Error(`README TypeScript example containing ${JSON.stringify(containing)} not found`)
+    throw new Error(`reference TypeScript example containing ${JSON.stringify(containing)} not found`)
   }
   return block.replace(/^import[^\n]+\n\n/, "")
 }
@@ -32,9 +32,9 @@ async function runReadmeExample(containing: string, store: Store): Promise<void>
   await execute(store, Conflict)
 }
 
-describe("README example", () => {
+describe("reference example", () => {
   test("states the durability, topology, path, and trust boundaries", async () => {
-    const readme = await readFile(new URL("../README.md", import.meta.url), "utf8")
+    const readme = await readFile(new URL("../docs/reference.md", import.meta.url), "utf8")
 
     for (const contract of [
       "git 2.36",

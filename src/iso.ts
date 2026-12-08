@@ -280,7 +280,7 @@ export function createIsoBackend(options: { fs?: FsClient } = {}): GitomicBacken
     objects.set(commit.oid, commit)
     // Durably written but unreferenced until the publish adopts it. No pin ref
     // guards that window; see the residual-risk note on the shell backend's
-    // `writeCommit` and the README's durability section.
+    // `writeCommit` and the reference docs/reference.md durability section.
     await objectWriter.writeObjects(gitdir, objects.values())
     return commit.oid
   }

@@ -299,14 +299,14 @@ export function createShellRuntime(options: ShellBackendOptions = {}): {
     // wide, and a hidden reachability ref is a durable trace the caller did not
     // ask for.
     //
-    // RESIDUAL RISK — deliberately accepted, and stated in the README so it does
+    // RESIDUAL RISK — deliberately accepted, and stated in docs/reference.md so it does
     // not become an invisible assumption: a repository configured with an
     // aggressive `gc.pruneExpire`, or anyone running `git gc --prune=now` /
     // `git prune --expire=now` CONCURRENTLY with a transaction, can reclaim the
     // commit inside that window. The publish then fails loudly on the missing
     // object instead of moving the ref (see the pruned-mid-flight test in
     // tests/concurrency.test.ts). To close the hole rather than accept it, a
-    // reachability ref belongs here — and the README claim must change with it.
+    // reachability ref belongs here — and the reference claim must change with it.
     writeCommit: async (repo, input) => {
       // 39597 (@cto 2026-11-30): the write's own git-child census, reported once per call through
       // `onWriteCommit`. It is the production proof that the candidate-tree reuse below is taken, and the number

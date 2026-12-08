@@ -930,11 +930,11 @@ describe("a leased delete rides the same atomic publish (oid null)", () => {
   })
 })
 
-describe("the README and CHANGELOG document MULTI and the batched fetch", () => {
+describe("the reference and CHANGELOG document MULTI and the batched fetch", () => {
   test("MULTI is no longer planned, and the private namespace and its prune are stated", async () => {
     const { readFile } = await import("node:fs/promises")
     const { fileURLToPath } = await import("node:url")
-    const readme = await readFile(fileURLToPath(new URL("../README.md", import.meta.url)), "utf8")
+    const readme = await readFile(fileURLToPath(new URL("../docs/reference.md", import.meta.url)), "utf8")
     const changelog = await readFile(fileURLToPath(new URL("../CHANGELOG.md", import.meta.url)), "utf8")
     expect(readme).toMatch(/\| `MULTI` +\| `also` on `append` \/ `transact` +\|/)
     expect(readme).not.toContain("(planned)")

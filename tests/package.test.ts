@@ -171,11 +171,12 @@ describe("package dependency boundary", () => {
     const packageManifest = await manifest()
     const changelog = await readFile(new URL("../CHANGELOG.md", import.meta.url), "utf8")
     const readme = await readFile(new URL("../README.md", import.meta.url), "utf8")
+    const reference = await readFile(new URL("../docs/reference.md", import.meta.url), "utf8")
 
     expect(packageManifest.files).toContain("CHANGELOG.md")
     expect(changelog).toContain(`## ${packageManifest.version}`)
     expect(openReader).toBeTypeOf("function")
-    expect(readme).toContain('import { openReader } from "gitomic"')
+    expect(reference).toContain('import { openReader } from "gitomic"')
     expect(readme).not.toContain("Not on npm yet")
   })
 

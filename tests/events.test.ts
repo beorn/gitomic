@@ -777,9 +777,9 @@ describe("acceptance: apply on an unchanged tree is still a no-op; empty commits
   })
 })
 
-describe("acceptance: the README and CHANGELOG document events", () => {
-  test("the README has an events section with the Redis table", async () => {
-    const readme = await readFile(fileURLToPath(new URL("../README.md", import.meta.url)), "utf8")
+describe("acceptance: the reference and CHANGELOG document events", () => {
+  test("the reference has an events section with the Redis table", async () => {
+    const readme = await readFile(fileURLToPath(new URL("../docs/reference.md", import.meta.url)), "utf8")
     expect(readme).toMatch(/^## Events/m)
     for (const row of ["listRefs", "transact", "append", "events", "watch"]) {
       expect(readme).toContain(row)
@@ -1162,9 +1162,9 @@ describe("the genesis commit is one object on every backend (CTO verdict number 
   })
 })
 
-describe("the README events example runs as written", () => {
+describe("the reference events example runs as written", () => {
   test("appends, transacts once, and reads back", async () => {
-    const readme = await readFile(fileURLToPath(new URL("../README.md", import.meta.url)), "utf8")
+    const readme = await readFile(fileURLToPath(new URL("../docs/reference.md", import.meta.url)), "utf8")
     const block = [...readme.matchAll(/```ts\n([\s\S]*?)\n```/g)]
       .map((match) => match[1] ?? "")
       .find((candidate) => candidate.includes("openEvents"))
