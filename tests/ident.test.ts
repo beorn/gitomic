@@ -467,3 +467,33 @@ describe("an ident git would rewrite is refused, never silently changed", () => 
     }
   })
 })
+
+// @failure The shell backend wrote commits through `commit-tree`, which re-encodes a message Git's verify_utf8 reads as
+// invalid: the noncharacters U+FFFE and U+FFFF (and their twins in every plane) and U+FDD0..U+FDEF. The stored message
+// was mojibake with no encoding header, and the same input gave the shell another commit id than mem and iso (42107
+// writes the exact bytes; git 2.56 evidence: /hh/var/@dev/km2/gitomic-42107/nonchar-check/RESULT.txt).
+// @level l1
+// @consumer every caller that compares commit ids across backends, and every reader of a commit message
+describe("a message holding Unicode noncharacters is written byte for byte", () => {
+  test.each([
+    ["U+FFFF", "close ￿"],
+    ["U+FFFE", "close ￾"],
+    ["U+FDD0", "close ﷐"],
+    ["U+10FFFF", "close \u{10FFFF}"],
+  ])("%s gives one oid on mem, iso and shell, and the shell stores its bytes", async (_codepoint, message) => {
+    const all = await legs()
+    try {
+      const oids = await Promise.all(all.map(({ backend, repo }) => backend.writeCommit(repo, input({ message }))))
+      expect(new Set(oids).size, oids.join(" ")).toBe(1)
+      const shell = all.find((leg) => leg.name === "shell") as Leg
+      const { stdout } = await execFileAsync("git", ["--git-dir", shell.repo, "cat-file", "commit", oids[0] ?? ""], {
+        encoding: "buffer",
+      })
+      // The subject is `<writer>: <message>`; its bytes are the message's UTF-8, unchanged.
+      expect(stdout.includes(Buffer.from(`\n\nkm: ${message}\n`, "utf8")), stdout.toString("hex")).toBe(true)
+      expect((await shell.backend.readCommit(shell.repo, oids[0] ?? "")).message).toContain(message)
+    } finally {
+      await Promise.all(all.map((leg) => leg.cleanup()))
+    }
+  })
+})

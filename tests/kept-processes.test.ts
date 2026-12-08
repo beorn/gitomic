@@ -347,7 +347,8 @@ describe.each(refFormats)(
           : "error"
       expect(kind(outcome), outcome).toBe(before)
       // Git 2.56 words a missing ref `unable to resolve reference` and a held reftable lock `cannot lock references`,
-      // which REF_LOCK_FAILURE does not read, so both paths report them as errors (before 42107 too).
+      // which REF_LOCK_FAILURE does not read, so both paths report them as errors (before 42107 too). Issue 42202
+      // (@km/code/42202-gitomic-misread-ref-refusals) makes them read as moved and locked.
       const now = {
         stale: "moved",
         exists: "moved",
