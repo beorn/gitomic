@@ -1220,7 +1220,13 @@ class KeptGit {
     if (census !== undefined) child.once("spawn", () => (census.children += 1))
     const kept = new KeptProcess(child, group)
     this.#process = kept
+    watchHostExit()
     return kept
+  }
+
+  /** A Git process of this command is running now. */
+  get running(): boolean {
+    return this.#process !== undefined && this.#process.ended === undefined
   }
 
   async #close(): Promise<void> {
@@ -1278,13 +1284,7 @@ export async function inKeptSession<T>(call: () => Promise<T>): Promise<T> {
   try {
     return await keptSessions.run(used, call)
   } finally {
-    const closing = await Promise.allSettled(
-      [...used].flatMap((key) => {
-        const kept = keptGits.get(key)
-        return kept === undefined ? [] : [kept.close()]
-      }),
-    )
-    for (const settled of closing) if (settled.status === "rejected") warnKeptProcess(settled.reason)
+    await closeKept([...used].flatMap((key) => keptGits.get(key) ?? []))
   }
 }
 
@@ -1294,6 +1294,34 @@ export async function inKeptSession<T>(call: () => Promise<T>): Promise<T> {
  * vacant (closed, retired or ended, with nothing queued), and the next request on it starts it afresh.
  */
 const keptGits = new Map<string, KeptGit>()
+
+let hostExitWatched = false
+
+/** From the first kept process on, a host that ends on its own ends its kept processes first. */
+function watchHostExit(): void {
+  if (hostExitWatched) return
+  hostExitWatched = true
+  process.on("beforeExit", endKeptBeforeHostExit)
+}
+
+/**
+ * The host's event loop is empty and it is about to exit: end every kept Git process still running, and wait for it.
+ * Let go, Git would end on stdin's EOF once its host was gone, but as an orphan, reaped only when its new parent gets
+ * round to it and a zombie in its group until then: under the "inherit" lifetime the host's own group, which a caller
+ * proving that group gone reads alive (42107: cas-p99's evidence child). The closes hold the host up; once they settle
+ * `beforeExit` comes again and finds nothing running. A host that calls `process.exit()` skips this, and its kept
+ * processes end on EOF as before.
+ */
+function endKeptBeforeHostExit(): void {
+  const running = [...keptGits.values()].filter((kept) => kept.running)
+  if (running.length > 0) void closeKept(running)
+}
+
+/** Close each of `kept`; a close that fails is a `GITOMIC_KEPT_PROCESS` warning, never a throw. */
+async function closeKept(kept: readonly KeptGit[]): Promise<void> {
+  const closing = await Promise.allSettled(kept.map((one) => one.close()))
+  for (const settled of closing) if (settled.status === "rejected") warnKeptProcess(settled.reason)
+}
 
 /**
  * A configuration's share of {@link keptGits}: the Git executable, lifetime, SIGTERM handling, idle close and

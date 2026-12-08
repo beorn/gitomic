@@ -116,24 +116,13 @@ async function until(check: () => boolean, what: string, ms = 15_000): Promise<v
   }
 }
 
-/** Running, as opposed to ended: a zombie waiting for a reaper that is not its dead parent has ended. */
-function running(pid: number): boolean {
-  if (process.platform === "linux") {
-    let stat: string
-    try {
-      stat = readFileSync(`/proc/${pid}/stat`, "utf8")
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false
-      throw error
-    }
-    const state = stat.charAt(stat.lastIndexOf(")") + 2)
-    return state !== "Z" && state !== "X"
-  }
+/** No process at all: not even a zombie waiting to be reaped, which `kill` answers as alive. */
+function gone(pid: number): boolean {
   try {
     process.kill(pid, 0)
-    return true
+    return false
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return true
     throw error
   }
 }
@@ -323,24 +312,34 @@ describe("kept Git processes (42107)", () => {
     expect(readers[1]!.child.exitCode).toBeNull()
   }, 120_000)
 
-  test("a host that never calls close() still exits, and its kept reader ends on EOF", async () => {
-    const fixture = await store()
-    const dir = scratch()
-    const starts = join(dir, "starts.log")
-    const wrapper = writeWrapper(dir, [`echo "$$ $*" >> '${starts}'`, `exec '${realGit}' "$@"`])
-    // The fixture keeps its idle close two minutes off, so a host held up by its kept reader is caught by this limit.
-    const host = spawnSync("bun", [hostExit, fixture.repo, wrapper], { encoding: "utf8", timeout: 60_000 })
-    expect(host.signal, `the host was still running after 60 s: ${host.stderr}`).toBeNull()
-    expect(host.status, host.stderr).toBe(0)
-    expect(JSON.parse(host.stdout.trim())).toEqual({ head: fixture.initial })
+  /**
+   * A kept reader left to end on EOF after its host was gone became an orphan, reaped only when its new parent got
+   * round to it and a zombie in the group it ran in until then: under the "inherit" lifetime the host's own group, so
+   * cas-p99, which proves its evidence child's group gone once the child exits, read it alive (42107 consumer census).
+   * The wrapper lingers a second after Git ends, so a reader the host leaves behind is still there when it returns.
+   */
+  test.each(["standalone", "inherit"] as const)(
+    "a host that never calls close() exits on its own, once it has ended and reaped its kept reader (%s)",
+    async (lifetime) => {
+      const fixture = await store()
+      const dir = scratch()
+      const starts = join(dir, "starts.log")
+      const wrapper = writeWrapper(dir, [`echo "$$ $*" >> '${starts}'`, `'${realGit}' "$@"`, "sleep 1"])
+      // The fixture keeps its idle close two minutes off, so a host held up by its kept reader is caught by this limit.
+      const host = spawnSync("bun", [hostExit, fixture.repo, wrapper, lifetime], { encoding: "utf8", timeout: 60_000 })
+      expect(host.signal, `the host was still running after 60 s: ${host.stderr}`).toBeNull()
+      expect(host.status, host.stderr).toBe(0)
+      expect(JSON.parse(host.stdout.trim())).toEqual({ head: fixture.initial })
 
-    const reader = readFileSync(starts, "utf8")
-      .split("\n")
-      .find((line) => line.endsWith(" cat-file --batch"))
-    expect(reader, "the host started a kept reader").toBeDefined()
-    const pid = Number(reader!.split(" ")[0])
-    await until(() => !running(pid), `the end of kept reader ${pid} after its host exited`)
-  }, 90_000)
+      const reader = readFileSync(starts, "utf8")
+        .split("\n")
+        .find((line) => line.endsWith(" cat-file --batch"))
+      expect(reader, "the host started a kept reader").toBeDefined()
+      const pid = Number(reader!.split(" ")[0])
+      expect(gone(pid), `kept reader ${pid} outlived its host`).toBe(true)
+    },
+    90_000,
+  )
 
   test("backends made with the same options share one kept set per repository; other options get their own", async () => {
     const fixture = await store()
@@ -357,24 +356,35 @@ describe("kept Git processes (42107)", () => {
     expect(spawned("cat-file", "--batch"), "another idle close is another set").toHaveLength(2)
   })
 
-  test("lookups made together share kept requests: a 600-path write asks the kept reader a few times", async () => {
+  test("lookups asked together share kept requests; one write's lookups go one at a time, a request or two each", async () => {
     const fixture = await store()
     const spawned = watchSpawns()
     const runtime = runtimeFor()
     const files = await open({ repo: fixture.repo, ref: "main", writer: "kept-asks", backend: runtime.backend })
-    await files.transact(async (map) => {
+    const seeded = await files.transact(async (map) => {
       for (let n = 0; n < 300; n += 1) map.set(`seed/n${n}.md`, `${n}\n`)
     }, "seed 300 files")
     const readers = spawned("cat-file", "--batch")
     expect(readers, "one kept reader").toHaveLength(1)
     const requests = countWrites(readers[0]!.child)
+    // Callers that do not wait for one another share the reader's requests.
+    const entries = await Promise.all(
+      Array.from({ length: 600 }, (_, n) =>
+        runtime.backend.readTreeExact(fixture.repo, seeded.oid, n < 300 ? `seed/n${n}.md` : `seed/absent${n}.md`),
+      ),
+    )
+    expect(entries.filter((entry) => entry !== undefined)).toHaveLength(300)
+    expect(requests(), "kept reader requests for 600 lookups asked together").toBeLessThanOrEqual(16)
+    // One write makes its backend calls one at a time (lazy-base.test.ts says why), so its 600 paths' lookups share
+    // nothing among themselves: a request or two per path, and never a listing of the tree.
+    const before = requests()
     const written = await files.transact(async (map) => {
       for (let n = 0; n < 300; n += 1) {
         map.set(`seed/n${n}.md`, `changed ${n}\n`)
         map.set(`added/a${n}.md`, `${n}\n`)
       }
     }, "change 300 files and add 300")
-    expect(requests(), "kept reader requests for one 600-path write").toBeLessThanOrEqual(16)
+    expect(requests() - before, "kept reader requests for one 600-path write").toBeLessThanOrEqual(1_200)
     expect(spawned("cat-file", "--batch"), "still one kept reader").toHaveLength(1)
     expect(await git(fixture.repo, "show", `${written.oid}:seed/n299.md`)).toBe("changed 299")
     expect(await git(fixture.repo, "show", `${written.oid}:added/a0.md`)).toBe("0")
