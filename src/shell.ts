@@ -827,6 +827,12 @@ async function run(command: string, args: readonly string[], options: GitOptions
 const DEFAULT_KEPT_IDLE_MS = 30_000
 /** The tail of stderr one kept request keeps for its error: where Git's fatal line is. */
 const KEPT_STDERR_CHARS = 16_384
+/**
+ * Requests one kept process serves before it is replaced. `update-ref --stdin` keeps every commit it parsed for a
+ * transaction (Git's save_commit_buffer), about 500 bytes each, so a process serving a fleet without end would grow by
+ * megabytes an hour; one fresh start every few thousand requests costs nothing measurable.
+ */
+const KEPT_REQUESTS_PER_PROCESS = 4_096
 
 /**
  * The plumbing a shell backend keeps open, one process per repository each (42107, @cto d10922b1): every read and
@@ -882,6 +888,8 @@ class KeptProcess {
   readonly exited = new Promise<void>((resolveExited) => (this.#exited = resolveExited))
   /** What it wrote to stderr since the current request began. */
   stderr = ""
+  /** Requests written to it so far; at {@link KEPT_REQUESTS_PER_PROCESS} it is replaced. */
+  served = 0
   /**
    * Where an "error" on the live process goes: a stop signal `kill` could not deliver (Node reports EPERM that way on
    * the direct-child route). The request or close in hand takes it; with none in hand it is reported, never dropped.
@@ -1076,6 +1084,7 @@ class KeptGit {
     const current = this.#process
     const kept = current !== undefined && current.ended === undefined ? current : this.#start(runtime)
     kept.stderr = ""
+    kept.served += 1
     kept.hold()
     const pid = kept.child.pid
     const release = kept.group && pid !== undefined ? holdGroup(pid, sigterm) : noRelease
@@ -1096,7 +1105,11 @@ class KeptGit {
         if (custody === "hold") void kept.closed.then(release)
         else release()
         kept.letGo()
-        if (this.#process === kept) {
+        if (this.#process === kept && kept.served >= KEPT_REQUESTS_PER_PROCESS) {
+          // It has served its share: the next request starts a fresh process, and this one ends on its EOF.
+          this.#process = undefined
+          void this.#finish(kept, false).catch(warnKeptProcess)
+        } else if (this.#process === kept) {
           this.#idle = setTimeout(() => void this.close().catch(warnKeptProcess), idleMs)
           this.#idle.unref()
         }
@@ -1166,17 +1179,24 @@ class KeptGit {
     return kept
   }
 
-  /** Git ends on stdin's EOF; one that has not within the grace is stopped, its group included, and named if it lives on. */
   async #close(): Promise<void> {
     clearTimeout(this.#idle)
     this.#idle = undefined
     const kept = this.#process
     this.#process = undefined
-    if (kept === undefined || kept.ended !== undefined) return
+    // An explicit close is awaited: the host stays up until Git has ended.
+    if (kept !== undefined) await this.#finish(kept, true)
+  }
+
+  /**
+   * Git ends on stdin's EOF; one that has not within the grace is stopped, its group included, and named if it lives
+   * on. `hold` keeps the host up meanwhile; a process retired in the background does not, and ends on EOF anyway.
+   */
+  async #finish(kept: KeptProcess, hold: boolean): Promise<void> {
+    if (kept.ended !== undefined) return
     let failure: Error | undefined
     kept.onError = (error) => (failure ??= error)
-    // An explicit close is awaited: the host stays up until Git has ended.
-    kept.hold()
+    if (hold) kept.hold()
     try {
       kept.child.stdin.end()
       for (const signal of [undefined, "SIGTERM", "SIGKILL"] as const) {
