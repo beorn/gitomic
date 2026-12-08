@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url"
 
 import { afterEach, describe, expect, test, vi } from "vitest"
 
+import { main } from "../src/bin.js"
 import { GitProcessEnded } from "../src/index.js"
 import { createShellRuntime, parseRefLockFailures } from "../src/shell.js"
 import { createBareRepo, git } from "./helpers/git.js"
@@ -293,6 +294,35 @@ describe("kept Git processes (42107)", () => {
     const pid = Number(reader!.split(" ")[0])
     await until(() => !running(pid), `the end of kept reader ${pid} after its host exited`)
   }, 90_000)
+
+  test("one gitomic command closes the kept processes it started before it answers", async () => {
+    const fixture = await store()
+    const spawned = watchSpawns()
+    const stderr: string[] = []
+    async function* stdin(): AsyncGenerator<string> {
+      yield "written by one command\n"
+    }
+    const code = await main(["write", `${fixture.repo}#main`, "-m", "one command", "a/b.md=-"], {
+      stdin: stdin(),
+      stdout: { write: () => true },
+      stderr: { write: (chunk: string) => stderr.push(chunk) },
+    })
+    expect(code, stderr.join("")).toBe(0)
+    expect(await git(fixture.repo, "show", "main:a/b.md")).toBe("written by one command")
+    const kept = [
+      ...spawned("cat-file", "--batch"),
+      ...spawned("hash-object", "--stdin-paths"),
+      ...spawned("mktree", "--batch"),
+      ...spawned("update-ref", "--stdin"),
+    ]
+    expect(kept.length, "the write ran on kept processes").toBeGreaterThanOrEqual(5)
+    for (const { child } of kept) {
+      expect(
+        [child.exitCode, child.signalCode],
+        `${child.spawnargs.join(" ")} ended on EOF before main answered`,
+      ).toEqual([0, null])
+    }
+  })
 })
 
 const REFUSALS = ["stale", "exists", "missing", "held"] as const

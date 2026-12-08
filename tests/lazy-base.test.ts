@@ -1,4 +1,4 @@
-// @failure A transaction decodes every blob of the base tree before its update runs, so a write costs the whole vault (0.9 s and 175 MB on a 19,670-blob STATE root) instead of the handful of paths it names; the base is whole-tree strict on SHAPE but must be lazy on VALUES (25346).
+// @failure A transaction decodes every blob of the base tree before its update runs, so a write costs the whole vault (0.9 s and 175 MB on a 19,670-blob STATE root) instead of the handful of paths it names; the base must be lazy on VALUES (25346) and read only the paths a write touches (42107).
 // @level l1
 // @consumer every gitomic writer on a large tree — km's STATE rail, the agent-rig's bead-id and receipt stores, the yrd queue
 /**
@@ -11,8 +11,8 @@ import { join } from "node:path"
 
 import { afterEach, describe, expect, test } from "vitest"
 
-import { apply, open, openReader } from "../src/index.js"
-import type { GitomicBackend, Oid } from "../src/index.js"
+import { apply, open, openReader, TreePathCollision } from "../src/index.js"
+import type { GitMap, GitomicBackend, Oid } from "../src/index.js"
 import { createIsoBackend } from "../src/iso.js"
 import { createMemBackend } from "../src/mem.js"
 import { createShellBackend } from "../src/shell.js"
@@ -27,8 +27,12 @@ type Recorded = {
   blobCalls: Oid[][]
   /** Every `readTree` call: the commit it listed. */
   treeCalls: Oid[]
+  /** Every `readTree` call: the prefix it listed, `undefined` for the whole tree (42107). */
+  treePrefixes: (string | undefined)[]
   /** Every `readTreeExact` call: the path it looked up, in order (27226 part 2). */
   exactCalls: string[]
+  /** Every `readTreeExact` call: the commit it looked the path up in (42107). */
+  exactCommits: Oid[]
   reset(): void
 }
 
@@ -36,24 +40,32 @@ type Recorded = {
 function recordReads(source: GitomicBackend): Recorded {
   const blobCalls: Oid[][] = []
   const treeCalls: Oid[] = []
+  const treePrefixes: (string | undefined)[] = []
   const exactCalls: string[] = []
+  const exactCommits: Oid[] = []
   return {
     blobCalls,
     treeCalls,
+    treePrefixes,
     exactCalls,
+    exactCommits,
     reset: () => {
       blobCalls.length = 0
       treeCalls.length = 0
+      treePrefixes.length = 0
       exactCalls.length = 0
+      exactCommits.length = 0
     },
     backend: {
       ...source,
       readTree: (repo, commit, prefix) => {
         treeCalls.push(commit)
+        treePrefixes.push(prefix)
         return source.readTree(repo, commit, prefix)
       },
       readTreeExact: (repo, commit, path) => {
         exactCalls.push(path)
+        exactCommits.push(commit)
         return source.readTreeExact(repo, commit, path)
       },
       readBlobs: (repo, oids) => {
@@ -101,7 +113,10 @@ describe("transact reads only the base values it names (mem, 20,000 entries)", (
     )
 
     expect(committed.retries).toBe(0)
-    expect(recorded.treeCalls).toEqual([parent])
+    // No listing at all (42107): each path read or written, and the directory above the written ones, is one lookup.
+    expect(recorded.treeCalls).toEqual([])
+    expect(new Set(recorded.exactCalls)).toEqual(new Set(["notes", ...[1, 2, 3, 10, 11].map(notePath)]))
+    expect(new Set(recorded.exactCommits)).toEqual(new Set([parent]))
     expect(distinct(recorded.blobCalls)).toBe(5)
     expect(fetched(recorded.blobCalls)).toBe(5)
     // Each `await map.get` inside the update is one dependent read wave; the candidate's two reads are two more.
@@ -178,11 +193,13 @@ describe("transact reads only the base values it names (mem, 20,000 entries)", (
     )
 
     expect(committed.retries).toBe(1)
-    expect(recorded.treeCalls.length).toBe(2)
-    expect(recorded.treeCalls[0]).toBe(parent)
-    expect(recorded.treeCalls[1]).not.toBe(parent)
+    // No listing at all (42107): each attempt looked its paths up on its own parent, and on no other commit.
+    expect(recorded.treeCalls).toEqual([])
+    const attempts = [...new Set(recorded.exactCommits)]
+    expect(attempts.length).toBe(2)
+    expect(attempts[0]).toBe(parent)
     // The second attempt was built on the other writer's commit, which is the landed commit's parent.
-    expect(recorded.treeCalls[1]).toBe((await mem.readCommit("lazy-replay", committed.oid)).parent)
+    expect(attempts[1]).toBe((await mem.readCommit("lazy-replay", committed.oid)).parent)
     expect(fetched(recorded.blobCalls)).toBe(10)
     // The second attempt saw the other writer's value: nothing memoised crossed from the lost attempt.
     expect(seen).toEqual(["note 1\n", "moved by the other writer\n"])
@@ -217,7 +234,7 @@ describe("the shell backend on a 2,000-file tree", () => {
     traceDir = undefined
   })
 
-  test("an apply lists the tree once and cat-files only the touched blobs; keys and has still see every path", async () => {
+  test("an apply lists only the prefix its keys ask for and cat-files only the touched blobs; keys and has see every path", async () => {
     const fixture = await createBareRepo()
     try {
       // Traced from the store's first Git process: the kept reader (42107) starts once and serves every read.
@@ -250,7 +267,9 @@ describe("the shell backend on a 2,000-file tree", () => {
       )
 
       expect(committed.retries).toBe(0)
+      // The one listing is the prefix the candidate's keys asked for (42107); every other path was looked up exactly.
       expect(recorded.treeCalls).toEqual([parent])
+      expect(recorded.treePrefixes).toEqual(["notes/"])
       expect(recorded.blobCalls.length).toBe(1)
       expect(new Set(recorded.blobCalls[0])).toEqual(new Set(expects))
       // 2,000 paths minus the removed one; the overlay answers from the listing, not from decoded values.
@@ -421,7 +440,7 @@ describe("the shell backend on a 2,000-file tree", () => {
   })
 })
 
-describe("the listing keeps the tree strict on shape and the read strict on value", () => {
+describe("the base is strict on shape and mode where a write touches it, and on value where a read does", () => {
   async function createMixedRepo(): Promise<{
     repo: string
     tip: string
@@ -475,31 +494,115 @@ describe("the listing keeps the tree strict on shape and the read strict on valu
     })
   }
 
-  test("a gitlink or symlink in the listing refuses the transaction before any value is read", async () => {
-    const fixture = await createBareRepo()
-    try {
-      const noteOid = await gitWithInput(fixture.repo, "# note\n", "hash-object", "-w", "--stdin")
-      const tree = await gitWithInput(
-        fixture.repo,
-        `100644 blob ${noteOid}\tnote.md\0` + `160000 commit ${"a".repeat(40)}\tvendor\0`,
-        "mktree",
-        "-z",
-        "--missing",
-      )
-      const tip = await git(fixture.repo, "commit-tree", tree, "-p", fixture.initial, "-m", "a gitlink")
-      await git(fixture.repo, "update-ref", "refs/heads/main", tip, fixture.initial)
-      const recorded = recordReads(createShellBackend())
-      const store = await open({ repo: fixture.repo, ref: "main", writer: "worker", backend: recorded.backend })
-      await expect(
-        store.transact(async (map) => {
+  for (const { name, backend } of backends) {
+    test(`${name}: a write beside an untouched gitlink and symlink lands and keeps both; one that touches either is refused`, async () => {
+      const fixture = await createBareRepo()
+      try {
+        const noteOid = await gitWithInput(fixture.repo, "# note\n", "hash-object", "-w", "--stdin")
+        const targetOid = await gitWithInput(fixture.repo, "note.md", "hash-object", "-w", "--stdin")
+        const tree = await gitWithInput(
+          fixture.repo,
+          `100644 blob ${noteOid}\tnote.md\0` +
+            `120000 blob ${targetOid}\tlink.md\0` +
+            `160000 commit ${"a".repeat(40)}\tvendor\0`,
+          "mktree",
+          "-z",
+          "--missing",
+        )
+        const tip = await git(fixture.repo, "commit-tree", tree, "-p", fixture.initial, "-m", "a gitlink and a symlink")
+        await git(fixture.repo, "update-ref", "refs/heads/main", tip, fixture.initial)
+        const recorded = recordReads(backend())
+        const store = await open({ repo: fixture.repo, ref: "main", writer: "worker", backend: recorded.backend })
+        const kept = (commit: string) => git(fixture.repo, "ls-tree", commit, "--", "link.md", "vendor")
+
+        // Untouched (42107): the write lands beside them in the same directory, reads no value, and keeps both exactly.
+        const committed = await store.transact(async (map) => {
           map.set("other.md", "x\n")
-        }, "write beside a gitlink"),
-      ).rejects.toThrow(/unsupported Git tree mode 160000/)
-      expect(recorded.blobCalls).toEqual([])
-    } finally {
-      await fixture.cleanup()
-    }
-  })
+        }, "write beside a gitlink and a symlink")
+        expect(recorded.blobCalls).toEqual([])
+        expect(await kept(committed.oid)).toBe(await kept(tip))
+
+        // Touched: writing, deleting or reading either one, writing under the gitlink, or listing them is refused by mode.
+        const refusals: Array<[string, (map: GitMap) => Promise<unknown>, RegExp]> = [
+          ["overwrite the symlink", async (map) => map.set("link.md", "y\n"), /mode 120000/],
+          ["delete the gitlink", async (map) => map.delete("vendor"), /mode 160000/],
+          ["write under the gitlink", async (map) => map.set("vendor/inner.md", "z\n"), /mode 160000/],
+          ["read the symlink", (map) => map.get("link.md"), /mode 120000/],
+          ["list beside them", (map) => map.keys(), /mode 1[26]0000/],
+        ]
+        for (const [label, update, refusal] of refusals) {
+          await expect(
+            store.transact(async (map) => void (await update(map)), label),
+            label,
+          ).rejects.toThrow(refusal)
+        }
+        // An apply edit path is exposed before its value is prefetched: refused by mode, and nothing is read as a blob.
+        await expect(apply(store, committed.oid, [{ kind: "rm", path: "vendor" }], "rm the gitlink")).rejects.toThrow(
+          /mode 160000/,
+        )
+        expect(recorded.blobCalls).toEqual([])
+        expect(await store.head()).toBe(committed.oid)
+      } finally {
+        await fixture.cleanup()
+      }
+    })
+  }
+
+  for (const { name, backend } of [...backends, { name: "mem", backend: () => createMemBackend() }]) {
+    test(`${name}: the shape a write leaves is checked against the base it touches (42107)`, async () => {
+      const fixture = name === "mem" ? undefined : await createBareRepo()
+      try {
+        const store = await open({
+          repo: fixture?.repo ?? "scoped-shape",
+          ref: "main",
+          writer: "worker",
+          backend: backend(),
+        })
+        await store.transact(async (map) => {
+          map.set("file", "a file\n")
+          map.set("dir/inner.md", "in a directory\n")
+          map.set("elsewhere/untouched.md", "never read\n")
+        }, "seed")
+        const seeded = await store.head()
+        const collision = async (label: string, update: (map: GitMap) => void, file: string, descendant: string) => {
+          const refused = await store
+            .transact(async (map) => update(map), label)
+            .then(
+              () => new Error(`${label}: landed`),
+              (error: unknown) => error,
+            )
+          expect(refused, label).toBeInstanceOf(TreePathCollision)
+          expect(refused, label).toMatchObject({ file, descendant })
+        }
+        await collision(
+          "a file under a file the base keeps",
+          (map) => map.set("file/child.md", "x\n"),
+          "file",
+          "file/child.md",
+        )
+        await collision(
+          "a file where the base keeps a directory",
+          (map) => map.set("dir", "x\n"),
+          "dir",
+          "dir/inner.md",
+        )
+        expect(await store.head()).toBe(seeded)
+
+        // Deleting the other side in the same transaction makes either one a tree again.
+        await store.transact(async (map) => {
+          map.delete("file")
+          map.set("file/child.md", "now a directory\n")
+        }, "a file becomes a directory")
+        await store.transact(async (map) => {
+          map.delete("dir/inner.md")
+          map.set("dir", "now a file\n")
+        }, "a directory becomes a file")
+        expect(await store.at().keys()).toEqual(["dir", "elsewhere/untouched.md", "file/child.md"])
+      } finally {
+        await fixture?.cleanup()
+      }
+    })
+  }
 })
 
 describe("readTree and readBlobs agree across backends", () => {
@@ -587,7 +690,7 @@ describe("a snapshot reads its tree ONCE, however many paths it names (27226)", 
 
   test("a rejected exact lookup is not kept: the same Snapshot asks again", async () => {
     const recorded = recordReads(createMemBackend())
-    let failNext = true
+    let failNext = false
     const flaky = {
       ...recorded.backend,
       readTreeExact: async (repo: string, commit: Oid, path: string) => {
@@ -602,6 +705,8 @@ describe("a snapshot reads its tree ONCE, however many paths it names (27226)", 
     const store = await open({ repo: "one-exact-retry", ref: "main", writer: "worker", backend: flaky })
     const parent = await seedNotes(store, 3)
     recorded.reset()
+    // Armed after the seed: its transaction looks its own paths up exactly too (42107).
+    failNext = true
 
     const snapshot = store.at(parent)
     await expect(snapshot.get(notePath(1))).rejects.toThrow(/transient: the object store was busy/u)

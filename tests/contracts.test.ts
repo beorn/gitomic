@@ -200,6 +200,24 @@ describe("public contract guards", () => {
     }
   })
 
+  test("reads, lists and deletes under directories whose names hold a newline (42107)", async () => {
+    const fixture = await createBareRepo()
+    try {
+      const store = await open({ repo: fixture.repo, ref: "main", writer: "worker" })
+      const path = "odd\ndir/inner\nnest/note.md"
+      await store.transact(async (map) => map.set(path, "content"), "add under unusual directories")
+      expect(await store.at().get(path)).toBe("content")
+      expect(await store.at().keys("odd\ndir/inner")).toEqual([path])
+      await store.transact(async (map) => {
+        expect(await map.get(path)).toBe("content")
+        map.delete(path)
+      }, "delete under unusual directories")
+      expect(await store.at().has(path)).toBe(false)
+    } finally {
+      await fixture.cleanup()
+    }
+  })
+
   test("normalizes public paths and prefixes to NFC", async () => {
     const backend = createMemBackend()
     const store = await open({ repo: "normalized-paths", ref: "main", writer: "worker", backend })

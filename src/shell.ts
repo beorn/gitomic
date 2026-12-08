@@ -250,6 +250,7 @@ export function createShellRuntime(options: ShellBackendOptions = {}): {
     baseEnv,
     idleMs: normalizeTimeoutMs(options.keptIdleMs ?? DEFAULT_KEPT_IDLE_MS, "keptIdleMs"),
   })
+  keptSessions.getStore()?.add(kept)
   const genesisByGitDir = new Map<string, Promise<Oid>>()
   const candidateTrees = new WeakMap<object, { gitdir: string; input: CommitInput; tree: CommitTree }>()
   const refStorage = async (repo: string): Promise<"files" | "native"> =>
@@ -883,9 +884,13 @@ class KeptProcess {
   readonly child: ChildProcessWithoutNullStreams
   readonly group: boolean
   /** Settles when the process has ended and its pipes are drained (or it never started). */
-  readonly closed = new Promise<void>((resolveClosed) => (this.#closed = resolveClosed))
+  readonly closed = new Promise<void>((resolve) => {
+    this.#closed = resolve
+  })
   /** Settles when the process itself has ended (or never started); a helper may still hold its pipes. */
-  readonly exited = new Promise<void>((resolveExited) => (this.#exited = resolveExited))
+  readonly exited = new Promise<void>((resolve) => {
+    this.#exited = resolve
+  })
   /** What it wrote to stderr since the current request began. */
   stderr = ""
   /** Requests written to it so far; at {@link KEPT_REQUESTS_PER_PROCESS} it is replaced. */
@@ -935,7 +940,9 @@ class KeptProcess {
   }
 
   #more(): Promise<void> {
-    return new Promise<void>((resolveMore) => (this.#wake = resolveMore))
+    return new Promise<void>((resolve) => {
+      this.#wake = resolve
+    })
   }
 
   #newline(): number {
@@ -1133,7 +1140,8 @@ class KeptGit {
           stopFailed(error)
         }
       }
-      read(kept.answer(this.#label)).then(
+      // Both outcomes settle the request; neither handler throws, so the chain itself needs no catch.
+      void read(kept.answer(this.#label)).then(
         (value) => settle(() => resolveAnswer(value)),
         (error: unknown) => {
           retire()
@@ -1219,6 +1227,34 @@ function warnKeptProcess(error: unknown): void {
   )
 }
 
+/** The kept processes of every shell backend made while one {@link inKeptSession} call runs. */
+const keptSessions = new AsyncLocalStorage<Set<KeptProcesses>>()
+
+/**
+ * Run `call` as one session (42107, @cto): the kept Git processes of every shell backend made inside it are closed
+ * when it settles, before its result is returned or its error rethrown, so a one-shot command leaves no Git process
+ * behind it. A close that fails is the call's failure; when the call has already failed it is reported as a warning
+ * beside that failure, never dropped. A long-lived host keeps its backends and closes each runtime itself instead.
+ */
+export async function inKeptSession<T>(call: () => Promise<T>): Promise<T> {
+  const made = new Set<KeptProcesses>()
+  let outcome: { readonly value: T } | { readonly error: unknown }
+  try {
+    outcome = { value: await keptSessions.run(made, call) }
+  } catch (error) {
+    outcome = { error }
+  }
+  const closing = await Promise.allSettled([...made].map((kept) => kept.close()))
+  const failures = closing.flatMap((settled) => (settled.status === "rejected" ? [settled.reason as unknown] : []))
+  if ("error" in outcome) {
+    for (const failure of failures) warnKeptProcess(failure)
+    throw outcome.error
+  }
+  if (failures.length === 1) throw failures[0]
+  if (failures.length > 1) throw new AggregateError(failures, "gitomic could not close this call's kept Git processes")
+  return outcome.value
+}
+
 /** Every kept process one shell backend owns, by repository and command. */
 class KeptProcesses {
   readonly #kept = new Map<string, KeptGit>()
@@ -1268,7 +1304,9 @@ async function catObjects(repo: string, names: readonly string[]): Promise<(CatO
     const objects: (CatObject | undefined)[] = []
     for (const name of names) {
       const header = (await answer.line()).toString("utf8")
-      if (header === `${name} missing`) {
+      // A name Git resolves through a tree to a gitlink is answered by the gitlink's id: `submodule` from a current Git,
+      // `missing` from one that looks the commit up and does not hold it. Either way no object is read there.
+      if (header === `${name} missing` || /^(?:[0-9a-f]{40}|[0-9a-f]{64}) (?:missing|submodule)$/.test(header)) {
         objects.push(undefined)
         continue
       }
@@ -1314,8 +1352,9 @@ function parseTree(oid: Oid, body: Buffer): RawTreeEntry[] {
   for (let at = 0; at < body.length;) {
     const space = body.indexOf(0x20, at)
     const nul = space < 0 ? -1 : body.indexOf(0, space + 1)
-    if (space < 0 || nul < 0 || nul + 1 + width > body.length)
+    if (space < 0 || nul < 0 || nul + 1 + width > body.length) {
       throw new Error(`git tree ${oid} is malformed at byte ${at}`)
+    }
     if (nul === space + 1) throw new Error(`git tree ${oid} holds an empty file name at byte ${at}`)
     const mode = canonicalMode(oid, body.toString("latin1", at, space))
     const type = mode === "040000" ? "tree" : mode === "160000" ? "commit" : "blob"
@@ -1376,8 +1415,9 @@ async function refTransaction(repo: string, commands: readonly string[]): Promis
     return await keptGit(repo, "refs").request(input, async (answer) => {
       for (const step of ["start", "prepare", "commit"]) {
         const line = (await answer.line()).toString("utf8")
-        if (line !== `${step}: ok`)
+        if (line !== `${step}: ok`) {
           throw new Error(`git update-ref --stdin answered ${JSON.stringify(line)} to ${step}`)
+        }
       }
       return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), code: 0 }
     })
@@ -1679,10 +1719,9 @@ async function readTree(repo: string, commit: Oid, prefix?: string): Promise<Tre
   // The deepest directory every match sits under: a prefix is a string prefix, so "a/b" also matches "a/bc".
   const cut = normalizedPrefix.lastIndexOf("/")
   const top = cut < 0 ? "" : normalizedPrefix.slice(0, cut)
-  const [held, start] = await catObjects(repo, [commit, `${commit}:${top}`])
-  if (held === undefined) throw new Error(`git cat-file --batch: commit ${commit} is missing from the repository`)
+  const start = await readDirectory(repo, commit, top)
   const entries = new Map<string, TreeEntry>()
-  if (start !== undefined && start.type === "tree") {
+  if (start !== undefined) {
     const holds = (directory: string) =>
       `${directory}/`.startsWith(normalizedPrefix) || normalizedPrefix.startsWith(`${directory}/`)
     const trees = new Map<Oid, RawTreeEntry[]>([[start.oid, parseTree(start.oid, start.body)]])
@@ -1735,14 +1774,40 @@ async function readTreeExact(repo: string, commit: Oid, path: string): Promise<T
   const normalized = normalizePath(path)
   const cut = normalized.lastIndexOf("/")
   const name = Buffer.from(normalized.slice(cut + 1), "utf8")
-  // The commit is read beside the path's directory so a missing commit is refused, never answered as a missing path.
-  const [held, directory] = await catObjects(repo, [commit, `${commit}:${cut < 0 ? "" : normalized.slice(0, cut)}`])
-  if (held === undefined) throw new Error(`git cat-file --batch: commit ${commit} is missing from the repository`)
-  if (directory === undefined || directory.type !== "tree") return undefined
+  const directory = await readDirectory(repo, commit, cut < 0 ? "" : normalized.slice(0, cut))
+  if (directory === undefined) return undefined
   const entry = parseTree(directory.oid, directory.body).find((candidate) => candidate.name.equals(name))
   // A tree entry is not a listing member (`readTree` recurses trees away), so a directory answers "no blob here".
   if (entry === undefined || entry.type === "tree") return undefined
   return { oid: entry.oid, mode: assertTreeEntryMode(entry.mode, normalized, commit) }
+}
+
+/**
+ * The tree object at `directory` ("" for the root) of `commit`, read on the kept `cat-file`, or `undefined` when the
+ * commit's tree holds no directory there. Git resolves `<commit>:<directory>` by its literal bytes, so a directory is
+ * one request, read beside the commit so that a missing commit is refused by name, never answered as a missing path.
+ * `cat-file --batch` takes one name per line and a Git path may hold a newline, so the directory is named only up to
+ * its first component that holds one; from there it is walked down by entry oid, one request a level.
+ */
+async function readDirectory(repo: string, commit: Oid, directory: string): Promise<CatObject | undefined> {
+  const components = directory === "" ? [] : directory.split("/")
+  const unnamed = components.findIndex((component) => component.includes("\n"))
+  const named = unnamed < 0 ? components.length : unnamed
+  const [held, start] = await catObjects(repo, [commit, `${commit}:${components.slice(0, named).join("/")}`])
+  if (held === undefined) throw new Error(`git cat-file --batch: commit ${commit} is missing from the repository`)
+  let tree = start
+  for (const component of components.slice(named)) {
+    if (tree === undefined || tree.type !== "tree") return undefined
+    const name = Buffer.from(component, "utf8")
+    const entry = parseTree(tree.oid, tree.body).find((candidate) => candidate.name.equals(name))
+    if (entry === undefined || entry.type !== "tree") return undefined
+    const [object] = await catObjects(repo, [entry.oid])
+    if (object === undefined || object.type !== "tree") {
+      throw new Error(`git tree ${entry.oid} is missing from ${commit}`)
+    }
+    tree = object
+  }
+  return tree !== undefined && tree.type === "tree" ? tree : undefined
 }
 
 /**

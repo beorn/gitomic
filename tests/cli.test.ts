@@ -23,6 +23,18 @@ import { createShellBackend, open, openReader, type CommitMeta, type GitomicBack
 import { createMemBackend } from "../src/mem.js"
 import { createBareRepo, git, gitWithInput } from "./helpers/git.js"
 
+/** Point TMPDIR at a fresh directory until the returned restore runs, which also removes it. */
+async function ownTmpdir(): Promise<() => Promise<void>> {
+  const scratch = await mkdtemp(join(tmpdir(), "gitomic-cli-tmpdir-"))
+  const saved = process.env.TMPDIR
+  process.env.TMPDIR = scratch
+  return async () => {
+    if (saved === undefined) delete process.env.TMPDIR
+    else process.env.TMPDIR = saved
+    await rm(scratch, { recursive: true, force: true })
+  }
+}
+
 const ADDRESS = "repo#main"
 
 /** The blob oid of some content — independently computed, to check the CLI's own output against. */
@@ -122,6 +134,9 @@ describe("gitomic CLI — remote opening", () => {
     const source = pathToFileURL(join(workdir, "missing.git")).href
     const stdout = capture()
     const stderr = capture()
+    // Its own TMPDIR, as in remote.test.ts: the first rmSync must be this clone's cleanup, never the sweep of a clone
+    // another test file's run left in the shared one (seen once in a full run, 42107).
+    const restoreTmpdir = await ownTmpdir()
     const remove = vi.spyOn(fs, "rmSync").mockImplementationOnce(() => {
       throw new Error("cleanup denied")
     })
@@ -134,6 +149,7 @@ describe("gitomic CLI — remote opening", () => {
       const parents = remove.mock.calls.map(([path]) => path)
       remove.mockRestore()
       for (const parent of parents) fs.rmSync(parent, { recursive: true, force: true })
+      await restoreTmpdir()
     }
   })
 
@@ -147,6 +163,7 @@ describe("gitomic CLI — remote opening", () => {
       ]) {
         const stdout = capture()
         const stderr = capture()
+        const restoreTmpdir = await ownTmpdir()
         const remove = vi.spyOn(fs, "rmSync").mockImplementationOnce(() => {
           throw new Error("cleanup denied")
         })
@@ -159,6 +176,7 @@ describe("gitomic CLI — remote opening", () => {
           const parents = remove.mock.calls.map(([path]) => path)
           remove.mockRestore()
           for (const parent of parents) fs.rmSync(parent, { recursive: true, force: true })
+          await restoreTmpdir()
         }
       }
     } finally {

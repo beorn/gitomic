@@ -281,11 +281,13 @@ export type GitomicBackend = {
   head(repo: string, ref: string): Promise<Oid>
   readCommit(repo: string, oid: Oid): Promise<CommitMeta>
   /**
-   * List the whole tree, or only paths matching a non-empty string prefix:
-   * every regular blob's path, mode and oid, with NO value read. This is the
-   * base a transaction is strict about — a symlink, gitlink or non-NFC path
-   * fails here — and the only whole-tree read a write performs. A non-empty
-   * prefix that matches nothing throws `GitPrefixNotFoundError`.
+   * List the whole tree, or only the paths that start with a non-empty string
+   * prefix: every non-tree entry's path, mode and oid, with NO value read.
+   * Whether an entry is acceptable is decided where it is exposed
+   * (`assertExposed`), never here. A transaction lists only what it touches
+   * (42107): the prefixes its `keys` ask for and the entries under a path it
+   * adds. A non-empty prefix that matches nothing throws the named
+   * prefix-not-found error (`isGitPrefixNotFoundError`).
    */
   readTree(repo: string, commit: Oid, prefix?: string): Promise<TreeListing>
   /**

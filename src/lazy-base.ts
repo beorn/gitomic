@@ -1,27 +1,22 @@
 import { objectOid } from "./git-object.ts"
-import { assertRegularBlob, assertTreeShape, isPublicPath, normalizePath } from "./path.ts"
+import { assertRegularBlob, assertTreeShape, isGitPrefixNotFoundError, isPublicPath, normalizePath } from "./path.ts"
 import type { BlobValue, GitomicBackend, Oid, TreeEntry, TreeListing } from "./types.js"
 import { assertUtf8, decodeUtf8 } from "./utf8.ts"
 
 /**
- * The base tree of one transaction attempt: whole-tree strict on SHAPE, lazy on
- * VALUES.
+ * The base tree one transaction attempt or one Snapshot reads: scoped on SHAPE, lazy on VALUES.
  *
- * The listing (every path, mode and oid) is read and shape-validated once per
- * attempt, so a colliding, symlinked or gitlinked entry refuses the write as it
- * always did. A VALUE is fetched only when a read asks for it — the update's
- * `get`, the candidate's `readBase`, or `apply`'s prefetch of its edit paths —
- * and it is UTF-8-validated at that read, never for the blobs the write does
- * not touch. Reads issued in one microtask coalesce into one `readBlobs`; a
- * value is memoised by oid for the rest of the attempt.
+ * Only the paths a reader or a write touches are read from the tree (42107): an exact path, a prefix a `keys` asks
+ * for, the ancestors of a path a write adds and the entries under it. Each is exposed where it is touched, so a
+ * symlinked, gitlinked or colliding entry refuses the read or the write that meets it, and an untouched part of the
+ * tree is never read. A VALUE is fetched only when a read asks for it — the update's `get`, the candidate's
+ * `readBase`, or `apply`'s prefetch of its edit paths — and it is UTF-8-validated at that read, never for the blobs
+ * the write does not touch. Reads issued in one microtask coalesce into one `readBlobs`; a value is memoised by oid.
  *
- * A transaction's LazyBase is created inside one attempt and never outlives
- * it: a CAS replay builds a new one on the new parent, so no memoised value
- * crosses parents. A Snapshot keeps ONE LazyBase for its whole life, pinned at
- * its one commit, over the one map `createSnapshotBase` grows — a whole listing
- * for `keys(prefix)`, or a memoised exact entry per path asked (27226 part 2).
- * A value the Snapshot memoises can never go stale; a read that failed is not
- * memoised, so a later read of the same path asks the backend again.
+ * A transaction's base is created inside one attempt and never outlives it: a CAS replay builds a new one on the new
+ * parent, so no memoised entry or value crosses parents. A Snapshot keeps ONE base for its whole life, pinned at its
+ * one commit, over the one map `createSnapshotBase` grows (27226 part 2). A value or entry memoised at one commit can
+ * never go stale; a read that failed is not memoised, so a later read of the same path asks the backend again.
  */
 export type LazyBase = {
   readonly listing: TreeListing
@@ -44,24 +39,9 @@ export type LazyBase = {
 type Waiter = { readonly path: string; resolve(value: BlobValue): void; reject(error: unknown): void }
 
 /**
- * Read `commit`'s listing and build the lazy base on it. `prefix` is passed to the backend's `readTree`, which
- * lists the WHOLE tree and filters in JS; a Snapshot passes none so its one listing answers every prefix, and the
- * scoped form is kept for callers that want the filter pushed to the edges of the listing.
- */
-export async function readLazyBase(
-  backend: GitomicBackend,
-  repo: string,
-  commit: Oid,
-  prefix?: string,
-): Promise<LazyBase> {
-  return createLazyBase(backend, repo, commit, await backend.readTree(repo, commit, prefix))
-}
-
-/**
- * THE policy site for a listing exposed WHOLE: every entry must be a regular blob and the paths must be a tree,
- * refused by name before any value can be read. A transaction takes this exposure, so a base tree holding a
- * symlink or a gitlink refuses the write whatever paths it names. A reader that validates only what each verb
- * EXPOSES passes "caller" and calls this itself with the paths that verb exposes (see createSnapshotBase).
+ * THE policy site for the entries a read or a write exposes: every one must be a regular blob and the paths must be a
+ * tree, refused by name before any value can be read. Each verb calls it with the paths it exposes, a write with the
+ * base entries it touches (index.ts), so a symlink or gitlink refuses what meets it and nothing else (42107, 27226).
  *
  * One predicate decides a supported mode: assertRegularBlob in path.ts, called from here and from that verb site,
  * never a second mode test (27226, @cto acb610e6).
@@ -87,8 +67,8 @@ export function assertExposed(listing: TreeListing, paths: readonly string[]): v
  * from partial lookups — the map holds a subset of one whole listing, never a different tree.
  *
  * The base that reads VALUES is the ordinary LazyBase over that same live map, so the blob memo, the batching and
- * the read-error wrapping are the one implementation, not a second. Exposure is "caller": each verb validates the
- * paths it exposes with `assertExposed`, so a whole-tree refusal is not charged to a one-path read (27226), and the
+ * the read-error wrapping are the one implementation, not a second. Each verb validates the paths it exposes with
+ * `assertExposed`, so a whole-tree refusal is not charged to a one-path read (27226), and the
  * one `assertRegularBlob` predicate still decides acceptability at both entry points.
  */
 export type SnapshotBase = LazyBase & {
@@ -96,6 +76,12 @@ export type SnapshotBase = LazyBase & {
   resolveExact(path: string): Promise<void>
   /** Load and keep the whole listing, so every later `keys` and every later exact path answers with no read. */
   wholeListing(): Promise<void>
+  /**
+   * Load every entry whose path starts with `prefix` (a string prefix, as `readTree` takes it) into the one map, so a
+   * `keys` under it and every exact path under it answer with no further read; a prefix nothing matches loads nothing
+   * (42107). A loaded prefix answers every longer prefix it starts.
+   */
+  listPrefix(prefix: string): Promise<void>
 }
 
 export function createSnapshotBase(
@@ -105,7 +91,7 @@ export function createSnapshotBase(
   retention: BlobRetention = {},
 ): SnapshotBase {
   const entries = new Map<string, TreeEntry>()
-  const base = createLazyBase(backend, repo, commit, entries, "caller", retention)
+  const base = createLazyBase(backend, repo, commit, entries, retention)
   const resolved = new Set<string>()
   const exact = new Map<string, Promise<void>>()
   let whole: Promise<void> | undefined
@@ -133,14 +119,48 @@ export function createSnapshotBase(
     })
     return read
   }
+  // One read per prefix, held like an exact lookup's: a prefix already loaded, or the whole listing, answers every
+  // path and every longer prefix under it, and a rejected read leaves the map so a later ask reads again. The backends
+  // refuse a non-empty prefix that matches nothing with the named prefix-not-found error: here that part of the tree
+  // is empty, which is an answer, so only that error is read as one.
+  const prefixes = new Map<string, Promise<void>>()
+  const covering = (path: string): Promise<void> | undefined => {
+    if (whole !== undefined) return whole
+    for (const [prefix, read] of prefixes) if (path.startsWith(prefix)) return read
+    return undefined
+  }
+  const loadPrefix = (prefix: string): Promise<void> => {
+    if (prefix === "") return loadWhole()
+    const covered = covering(prefix)
+    if (covered !== undefined) return covered
+    const read = (async () => {
+      let listing: TreeListing
+      try {
+        listing = await backend.readTree(repo, commit, prefix)
+      } catch (error) {
+        if (isGitPrefixNotFoundError(error)) return
+        throw error
+      }
+      for (const [path, entry] of listing) entries.set(path, entry)
+    })()
+    prefixes.set(prefix, read)
+    read.catch(() => {
+      if (prefixes.get(prefix) === read) prefixes.delete(prefix)
+    })
+    return read
+  }
   return {
     ...base,
     async wholeListing() {
       await loadWhole()
     },
+    async listPrefix(prefix) {
+      await loadPrefix(prefix)
+    },
     async resolveExact(path) {
-      if (whole !== undefined) return whole
       const normalized = normalizePath(path)
+      const covered = covering(normalized)
+      if (covered !== undefined) return covered
       if (resolved.has(normalized)) return
       await loadExact(normalized)
     },
@@ -162,10 +182,8 @@ export function createLazyBase(
   repo: string,
   parent: Oid,
   listing: TreeListing,
-  exposure: "whole" | "caller" = "whole",
   retention: BlobRetention = {},
 ): LazyBase {
-  if (exposure === "whole") assertExposed(listing, [...listing.keys()])
   const algorithm = parent.length === 64 ? "sha256" : "sha1"
   const retainBlobValues = retention.retainBlobValues ?? true
   const memo = new Map<Oid, Promise<BlobValue>>()

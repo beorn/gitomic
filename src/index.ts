@@ -45,7 +45,7 @@ export { TransactionMadeNoProgress } from "./errors.ts"
 import { candidateTreeAttempts, cloneIdent, GITOMIC_IDENT, validateOid } from "./git-object.ts"
 import { assertTreeShape, isPublicPath, normalizePath, normalizePrefix } from "./path.ts"
 export { assertRegularBlob, invalidTreePathReason } from "./path.ts"
-import { assertExposed, createSnapshotBase, readLazyBase, type LazyBase } from "./lazy-base.ts"
+import { assertExposed, createSnapshotBase, type LazyBase, type SnapshotBase } from "./lazy-base.ts"
 import { createShellBackend } from "./shell.ts"
 import type {
   Candidate,
@@ -825,14 +825,23 @@ async function transactSequenceBody<R>(
                 throw new AlreadyKept(keep, stepBase)
               }
             }
-            const base = await readLazyBase(context.backend, context.repo, stepBase)
+            // The base reads only what this attempt touches (42107): the paths it reads, lists and writes.
+            const base = createSnapshotBase(context.backend, context.repo, stepBase)
             const prefetch = (update as PrefetchingUpdate)[PREFETCH_PATHS]
-            if (prefetch !== undefined) await base.prefetch(prefetch)
+            if (prefetch !== undefined) {
+              // Each edit path is exposed before its value is read, as every read of the base is.
+              await base.prefetch(await Promise.all([...prefetch].map((path) => exposedPath(base, path))))
+            }
             const { map, changes, modeSources } = makeOverlay(base)
             await update(map, stepBase, { tips })
+            // Each time a decision is drawn from the changes (the candidate may still add to them), the paths they
+            // touch are settled first: read exactly, exposed, and the next tree's shape checked around them.
+            const settled = async (): Promise<Map<string, BlobValue | undefined>> => {
+              await settleWrite(base, changes)
+              return removeNoopChanges(base, changes)
+            }
             let treeAttempt: object | undefined
             const commitInput = (effective: ReadonlyMap<string, BlobValue | undefined>, commitMessage: string) => {
-              assertNextTree(base, effective)
               const input: CommitInput = {
                 parent: stepBase,
                 ...(keeps === undefined ? {} : { parents: [stepBase, ...keeps], allowEmpty: true }),
@@ -852,18 +861,19 @@ async function transactSequenceBody<R>(
             }
             let report: readonly string[] | undefined
             if (candidate !== undefined) {
-              const changed = [...removeNoopChanges(base, changes).keys()].sort()
+              const changed = [...(await settled()).keys()].sort()
               const verdict = await candidate({
                 base: stepBase,
                 changed,
                 map,
-                readBase: (path) => base.get(path),
+                readBase: async (path) => base.get(await exposedPath(base, path)),
                 materialize: async () => {
                   treeAttempt ??= {}
+                  const effective = await settled()
                   return backendOid(
                     await context.backend.writeCommit(
                       context.repo,
-                      commitInput(removeNoopChanges(base, changes), `gitomic candidate for: ${message.trim()}`),
+                      commitInput(effective, `gitomic candidate for: ${message.trim()}`),
                     ),
                   )
                 },
@@ -873,7 +883,7 @@ async function transactSequenceBody<R>(
               }
               report = verdict?.report === undefined ? [] : [...verdict.report]
             }
-            const effective = removeNoopChanges(base, changes)
+            const effective = await settled()
             // With keeps the parents are the change, so an unchanged tree still commits.
             if (effective.size === 0 && keeps === undefined) {
               lastMap = map
@@ -932,7 +942,7 @@ function makeSnapshot(
   // is exactly what it always was. Once the whole listing is loaded every later exact path answers from the map with
   // no child; the exact lookup never answers `keys`, and `keys` never assembles from partial lookups.
   //
-  // The map is read with the "caller" exposure and each verb validates only the paths it EXPOSES (27226): a
+  // Each verb validates only the paths it EXPOSES (27226), as a transaction's reads and writes do (42107): a
   // whole-tree refusal here would charge every read for the whole tree (measured 15-20 ms of assertion on STATE's
   // 25,138 entries) and would refuse a tree wholesale where the refusal was always scoped to what a read exposes
   // (tests/iso.test.ts "scopes reader blob validation to the requested path prefix"). A path or prefix the map does
@@ -940,8 +950,7 @@ function makeSnapshot(
   const root = pinned.then(({ oid }) => createSnapshotBase(context.backend, context.repo, oid, { retainBlobValues }))
   const scope = async (path: string): Promise<LazyBase> => {
     const base = await root
-    await base.resolveExact(path)
-    assertExposed(base.listing, [path])
+    await exposedPath(base, path)
     return base
   }
   return {
@@ -992,35 +1001,62 @@ async function* watchRef(context: ReaderContext, options: RefTipWatchOptions): A
   }
 }
 
-function assertNextTree(base: LazyBase, changes: ReadonlyMap<string, BlobValue | undefined>): void {
-  const next = new Set(base.listing.keys())
-  for (const [path, content] of changes) {
-    if (content === undefined) next.delete(path)
-    else next.add(path)
+/** Resolve one path of a scoped base and expose it: the one gate every read of the base passes (42107, 27226). */
+async function exposedPath(base: SnapshotBase, path: string): Promise<string> {
+  const normalized = normalizePath(path)
+  await base.resolveExact(normalized)
+  assertExposed(base.listing, [normalized])
+  return normalized
+}
+
+/**
+ * Settle the paths one write touches before anything is decided from the base (42107). Every changed path, and each
+ * ancestor of an added one, is read exactly; the base entries under each added path are listed. The base entries the
+ * write touches are exposed as a read of them is, so a symlink or gitlink refuses the write that meets it, by name,
+ * and nowhere else: the rest of the tree is never read. Then the next tree's shape is checked over what the write
+ * adds and what the base still holds around it, by the one shape predicate: a file under a file the next tree keeps,
+ * or a file where it keeps a directory, is a TreePathCollision.
+ */
+async function settleWrite(base: SnapshotBase, changes: ReadonlyMap<string, BlobValue | undefined>): Promise<void> {
+  const added = [...changes].flatMap(([path, content]) => (content === undefined ? [] : [path]))
+  const ancestors = new Set<string>()
+  for (const path of added) {
+    for (let cut = path.indexOf("/"); cut >= 0; cut = path.indexOf("/", cut + 1)) ancestors.add(path.slice(0, cut))
   }
-  assertTreeShape(next)
+  await Promise.all([...changes.keys(), ...ancestors].map((path) => base.resolveExact(path)))
+  // A path the base holds as a file has nothing under it; only an added path it does not hold may name its directory.
+  await Promise.all(added.filter((path) => !base.has(path)).map((path) => base.listPrefix(`${path}/`)))
+  const below = added.map((path) => `${path}/`)
+  const under = [...base.listing.keys()].filter((path) => below.some((prefix) => path.startsWith(prefix)))
+  assertExposed(
+    base.listing,
+    [...changes.keys(), ...ancestors, ...under].filter((path) => base.has(path)),
+  )
+  const kept = (path: string): boolean => (changes.has(path) ? changes.get(path) !== undefined : base.has(path))
+  assertTreeShape(new Set([...added, ...[...ancestors].filter(kept), ...under.filter(kept)]))
 }
 
 function backendOid(value: unknown): Oid {
   return validateOid(value, "backend returned an invalid Git object id")
 }
 
-function makeOverlay(base: LazyBase): {
+function makeOverlay(base: SnapshotBase): {
   map: GitMap
   changes: Map<string, BlobValue | undefined>
   modeSources: Map<string, string>
 } {
   const changes = new Map<string, BlobValue | undefined>()
   const modeSources = new Map<string, string>()
-  const raw = (path: string): Promise<BlobValue | undefined> =>
-    changes.has(path) ? Promise.resolve(changes.get(path)) : base.raw(path)
+  const raw = async (path: string): Promise<BlobValue | undefined> =>
+    changes.has(path) ? changes.get(path) : base.raw(await exposedPath(base, path))
   const get = async (path: string): Promise<string | undefined> => {
-    if (!changes.has(path)) return base.get(path)
+    if (!changes.has(path)) return base.get(await exposedPath(base, path))
     const value = changes.get(path)
     if (value === undefined || typeof value === "string") return value
     return decodeUtf8(value, `Git blob at ${JSON.stringify(path)}`)
   }
-  const present = (path: string): boolean => (changes.has(path) ? changes.get(path) !== undefined : base.has(path))
+  const present = async (path: string): Promise<boolean> =>
+    changes.has(path) ? changes.get(path) !== undefined : base.has(await exposedPath(base, path))
   const map: GitMap = {
     // oxlint-disable-next-line typescript/require-await -- Promise-typed reads reject validation errors, never throw synchronously.
     async get(path) {
@@ -1041,12 +1077,17 @@ function makeOverlay(base: LazyBase): {
     // oxlint-disable-next-line typescript/require-await -- Promise-typed reads reject validation errors, never throw synchronously.
     async keys(prefix = "") {
       const normalized = normalizePrefix(prefix)
-      const keys = new Set(base.publicPaths())
+      // Only the prefix is listed (42107), and what it lists is exposed as a read of it is.
+      await base.listPrefix(normalized)
+      const listed = [...base.listing.keys()].filter((path) => path.startsWith(normalized))
+      assertExposed(base.listing, listed)
+      const keys = new Set(listed.filter(isPublicPath))
       for (const [path, value] of changes) {
+        if (!path.startsWith(normalized)) continue
         if (value === undefined) keys.delete(path)
         else keys.add(path)
       }
-      return [...keys].filter((path) => path.startsWith(normalized)).sort()
+      return [...keys].sort()
     },
   }
   // A chain of moves keeps the first source's mode: a to b, then b to c, leaves c with a's.

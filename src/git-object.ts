@@ -49,8 +49,9 @@ export type GitTreeObjectEntry = {
   /**
    * The mode this entry carries: the listing vocabulary widened by the tree mode this layer alone can see (27226,
    * @cto 6c07a697). The ISO backend's canonical check must encode an admitted entry with the mode Git actually has
-   * to prove tree order and UTF-8, and the writer below reaches here only after assertRegularBlob admitted the mode,
-   * so only 100644/100755/40000 are ever written — but never `string`, so a switch over modes stays exhaustive.
+   * to prove tree order and UTF-8. A writer writes 100644/100755 for every path a write touches, each admitted by
+   * assertRegularBlob where the transaction exposed it, and carries an untouched entry with the mode Git has (42107)
+   * — but never `string`, so a switch over modes stays exhaustive.
    */
   mode: GitTreeObjectEntryMode
   path: string

@@ -22,7 +22,7 @@ import {
 import type { GitObject, GitTreeObjectEntry } from "./git-object.js"
 import { createDurableObjectWriter } from "./iso-durable.ts"
 import { rejectLegacyProvenance } from "./options.ts"
-import { assertGitPrefixMatched, assertRegularBlob, assertTreePath, normalizePath, normalizePrefix } from "./path.ts"
+import { assertGitPrefixMatched, assertTreePath, normalizePath, normalizePrefix } from "./path.ts"
 import { createShellRuntime } from "./shell.ts"
 import { assertTreeEntryMode, diffTreeListings } from "./types.ts"
 import type {
@@ -354,7 +354,8 @@ function encodeTreeNode(node: TreeNode, objects: Map<Oid, GitObject>): Oid {
       entries.push({ mode: "40000", path, oid: encodeTreeNode(entry, objects) })
       continue
     }
-    assertRegularBlob(path, entry.mode, "blob")
+    // A path the write touches was admitted as a regular blob where the transaction exposed it, and is written 100644
+    // or 100755; an untouched entry is carried with the mode Git has, as the shell writer carries it (42107).
     entries.push({ mode: entry.mode, path, oid: entry.oid })
   }
   const tree = encodeTreeEntries(entries)

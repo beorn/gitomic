@@ -47,6 +47,7 @@ import {
   type Trailer,
 } from "./index.ts"
 import { putPrecondition, readTextFile } from "./checkout-edits.ts"
+import { inKeptSession } from "./shell.ts"
 import { decodeUtf8 } from "./utf8.ts"
 import { invalidTreePathReason, isPublicPath } from "./path.ts"
 
@@ -206,6 +207,16 @@ import { invalidTreePathReason, isPublicPath } from "./path.ts"
  * does not add): `read --log`, `commit <checkout>`.
  */
 export async function main(argv: string[], io: CliIo = {}): Promise<number> {
+  // One command, one session (42107): the kept Git processes of every backend it makes are closed before it answers.
+  try {
+    return await inKeptSession(() => runOneCommand(argv, io))
+  } catch (error) {
+    // Only a close that failed reaches here: runOneCommand answers every failure of the command itself.
+    return reportError(error, io.stderr ?? process.stderr)
+  }
+}
+
+async function runOneCommand(argv: string[], io: CliIo): Promise<number> {
   const stdout = io.stdout ?? process.stdout
   const stderr = io.stderr ?? process.stderr
   const stdin = io.stdin ?? process.stdin
