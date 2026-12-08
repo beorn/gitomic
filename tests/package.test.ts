@@ -127,7 +127,7 @@ describe("package dependency boundary", () => {
     // @bearly/flock is the estate's one fd-held flock; @bearly/pacing is the shared retry jitter (25676);
     // @bearly/cli-process is the shared CLI entry that lets stdout drain (hh 27071). None imports gitomic.
     expect(packageManifest.dependencies).toEqual({
-      "@bearly/cli-process": "^0.1.0",
+      "@bearly/cli-process": "0.1.0",
       "@bearly/flock": "^0.2.2",
       "@bearly/pacing": "^0.1.0",
     })
