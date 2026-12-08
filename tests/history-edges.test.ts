@@ -203,21 +203,42 @@ describe("readHistoryEdges", () => {
 
   const GROUP_STOP_GRACE_MS = 2_000
 
+  /**
+   * A process's state letter from /proc (R, S, Z...), or undefined once its pid is gone. An orphaned helper is adopted by
+   * the nearest subreaper, which may be the harness running these tests and reaps on its own schedule: until then the
+   * helper is a zombie (Z), which has exited and released everything it held, though `kill(pid, 0)` still finds it.
+   */
+  function processState(pid: number): string | undefined {
+    try {
+      process.kill(pid, 0)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return undefined
+      throw error
+    }
+    if (process.platform !== "linux") return "alive"
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
+      return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0]
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+      throw error
+    }
+  }
+
   function beAlive(pid: number): void {
-    expect(() => process.kill(pid, 0)).not.toThrow()
+    const state = processState(pid)
+    expect(state === undefined || state === "Z" ? "exited" : "alive", `pid ${pid} is in state ${state}`).toBe("alive")
   }
 
   function beDead(pid: number): void {
-    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/u)
+    const state = processState(pid)
+    expect(state === undefined || state === "Z" ? "exited" : "alive", `pid ${pid} is in state ${state}`).toBe("exited")
   }
 
   async function waitForDeath(pid: number): Promise<void> {
     for (let attempt = 0; attempt < 100; attempt += 1) {
-      try {
-        process.kill(pid, 0)
-      } catch {
-        return
-      }
+      const state = processState(pid)
+      if (state === undefined || state === "Z") return
       await new Promise((settle) => setTimeout(settle, 20))
     }
   }
@@ -519,8 +540,27 @@ describe("readHistoryEdges", () => {
       }
     }
 
+    /**
+     * The kept reader's half of a fake Git (42107): every name it is asked for is answered as an empty commit at
+     * "a"*40, one answer per line, until stdin ends.
+     */
+    const KEPT_READER = [
+      'if (args.includes("--batch")) {',
+      '  let pending = ""',
+      '  process.stdin.on("data", (chunk) => {',
+      "    pending += chunk",
+      '    for (let at = pending.indexOf("\\n"); at >= 0; at = pending.indexOf("\\n")) {',
+      "      pending = pending.slice(at + 1)",
+      '      process.stdout.write("a".repeat(40) + " commit 0\\n\\n")',
+      "    }",
+      "  })",
+      '  process.stdin.on("end", () => process.exit(0))',
+      "  return",
+      "}",
+    ]
+
     test.skipIf(process.platform !== "linux").each(["standalone", "inherit"] as const)(
-      "%s: a bounded command and the history stream land in the promised process group; unbounded never detaches",
+      "%s: a bounded command, a kept process and the history stream land in the promised process group; unbounded never detaches",
       async (lifetime) => {
         const fixture = await createBareRepo()
         const baseline = process.listenerCount("SIGTERM")
@@ -528,6 +568,7 @@ describe("readHistoryEdges", () => {
           await withFakeGit(
             [
               ...RECORD_SELF,
+              ...KEPT_READER,
               'if (args.includes("rev-list")) {',
               "  process.stdout.write(" + ONE_RECORD + ")",
               "  setTimeout(() => process.exit(0), 300)",
@@ -539,32 +580,42 @@ describe("readHistoryEdges", () => {
             async (fakeGit, pidFile) => {
               const baseEnv = { ...process.env, FAKE_PID_FILE: pidFile }
               const runtime = createShellRuntime({ gitExecutable: fakeGit, baseEnv, localTimeoutMs: 5_000, lifetime })
-              // A bounded command: head runs rev-parse --verify under localTimeoutMs.
-              expect(await runtime.backend.head(fixture.repo, "refs/heads/main")).toBe("a".repeat(40))
-              // The stream: the fake lingers 300 ms past its record so the group is observable while it is live.
-              const iterator = runtime.backend.readHistoryEdges!(fixture.repo, [fixture.initial])[
-                Symbol.asyncIterator
-              ]()
-              expect((await iterator.next()).done).toBe(false)
-              const forwardersWhileStreaming = process.listenerCount("SIGTERM")
-              await drain(iterator)
-              // An unbounded command never led a group and still does not, whatever the lifetime.
               const unbounded = createShellRuntime({ gitExecutable: fakeGit, baseEnv, lifetime })
-              expect(await unbounded.backend.head(fixture.repo, "refs/heads/main")).toBe("a".repeat(40))
-              const [command, stream, loose] = recorded(pidFile)
-              if (command === undefined || stream === undefined || loose === undefined) {
-                throw new Error("the fake Git recorded " + recorded(pidFile).length + " processes, expected 3")
+              try {
+                // A kept process (42107): head reads the ref through the kept cat-file.
+                expect(await runtime.backend.head(fixture.repo, "refs/heads/main")).toBe("a".repeat(40))
+                // A bounded command: isAncestor runs merge-base --is-ancestor once, under localTimeoutMs.
+                expect(await runtime.backend.isAncestor(fixture.repo, fixture.initial, fixture.initial)).toBe(true)
+                // The stream: the fake lingers 300 ms past its record so the group is observable while it is live.
+                const iterator = runtime.backend.readHistoryEdges!(fixture.repo, [fixture.initial])[
+                  Symbol.asyncIterator
+                ]()
+                expect((await iterator.next()).done).toBe(false)
+                const forwardersWhileStreaming = process.listenerCount("SIGTERM")
+                await drain(iterator)
+                // An unbounded command never led a group and still does not, whatever the lifetime.
+                expect(await unbounded.backend.isAncestor(fixture.repo, fixture.initial, fixture.initial)).toBe(true)
+                const [kept, command, stream, loose] = recorded(pidFile)
+                if (kept === undefined || command === undefined || stream === undefined || loose === undefined) {
+                  throw new Error("the fake Git recorded " + recorded(pidFile).length + " processes, expected 4")
+                }
+                if (lifetime === "standalone") {
+                  // Gitomic stops a kept process itself, so under a standalone lifetime it always leads its own group.
+                  expect(kept.pgid).toBe(kept.pid)
+                  expect(command.pgid).toBe(command.pid)
+                  expect(stream.pgid).toBe(stream.pid)
+                  expect(forwardersWhileStreaming).toBeGreaterThan(baseline)
+                } else {
+                  expect(kept.pgid).toBe(ownProcessGroup())
+                  expect(command.pgid).toBe(ownProcessGroup())
+                  expect(stream.pgid).toBe(ownProcessGroup())
+                  expect(forwardersWhileStreaming).toBe(baseline)
+                }
+                expect(loose.pgid).toBe(ownProcessGroup())
+              } finally {
+                await runtime.close()
+                await unbounded.close()
               }
-              if (lifetime === "standalone") {
-                expect(command.pgid).toBe(command.pid)
-                expect(stream.pgid).toBe(stream.pid)
-                expect(forwardersWhileStreaming).toBeGreaterThan(baseline)
-              } else {
-                expect(command.pgid).toBe(ownProcessGroup())
-                expect(stream.pgid).toBe(ownProcessGroup())
-                expect(forwardersWhileStreaming).toBe(baseline)
-              }
-              expect(loose.pgid).toBe(ownProcessGroup())
             },
           )
           expect(process.listenerCount("SIGTERM")).toBe(baseline)
@@ -574,9 +625,10 @@ describe("readHistoryEdges", () => {
       },
     )
 
-    test.skipIf(process.platform !== "linux")(
-      "inherit: a deadline and an early return stop the direct child only; a sibling in the group survives",
-      async () => {
+    // Both routes to a Git process: the kept reader (42107) that serves head, and a one-shot merge-base under run().
+    test.skipIf(process.platform !== "linux").each(["kept", "one-shot"] as const)(
+      "inherit, %s: a deadline and an early return stop the direct child only; a sibling in the group survives",
+      async (route) => {
         const fixture = await createBareRepo()
         const sibling = childProcess.spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" })
         const killSpy = vi.spyOn(process, "kill")
@@ -597,7 +649,11 @@ describe("readHistoryEdges", () => {
                 lifetime: "inherit",
               })
               // The deadline: SIGTERM is ignored by the fake, so only the SIGKILL escalation ends it.
-              const timedOut: unknown = await runtime.backend.head(fixture.repo, "refs/heads/main").then(
+              const command: Promise<unknown> =
+                route === "kept"
+                  ? runtime.backend.head(fixture.repo, "refs/heads/main")
+                  : runtime.backend.isAncestor(fixture.repo, fixture.initial, fixture.initial)
+              const timedOut: unknown = await command.then(
                 () => undefined,
                 (error: unknown) => error,
               )
@@ -717,9 +773,15 @@ describe("readHistoryEdges", () => {
       20_000,
     )
 
-    test.skipIf(process.platform !== "linux").each(["standalone", "inherit"] as const)(
-      "%s: a stop that fails in the bounded runner's deadline path settles the command; a live group stays held until its real close",
-      async (lifetime) => {
+    // Both routes to a Git process: the kept reader (42107) that serves head, and a one-shot merge-base under run().
+    test.skipIf(process.platform !== "linux").each([
+      ["standalone", "kept"],
+      ["standalone", "one-shot"],
+      ["inherit", "kept"],
+      ["inherit", "one-shot"],
+    ] as const)(
+      "%s, %s: a stop that fails in the deadline path settles the command; a live group stays held until its real close",
+      async (lifetime, route) => {
         const fixture = await createBareRepo()
         const baseline = process.listenerCount("SIGTERM")
         const realKill = process.kill.bind(process)
@@ -734,16 +796,22 @@ describe("readHistoryEdges", () => {
               localTimeoutMs: 300,
               lifetime,
             })
-            const outcome = runtime.backend.head(fixture.repo, "refs/heads/main")
-            // Catch the rev-parse child between its spawn and its 300 ms deadline, and make its stop fail.
+            const outcome: Promise<unknown> =
+              route === "kept"
+                ? runtime.backend.head(fixture.repo, "refs/heads/main")
+                : runtime.backend.isAncestor(fixture.repo, fixture.initial, fixture.initial)
+            // Judged below; handled here so a failure before that line cannot surface as an unhandled rejection.
+            void outcome.catch(() => undefined)
+            // Catch the child between its spawn and its 300 ms deadline, and make its stop fail.
+            const marker = route === "kept" ? "--batch" : "--is-ancestor"
             let child: ChildProcess | undefined
             for (let attempt = 0; attempt < 200 && child === undefined; attempt += 1) {
               child = spawnSpy.mock.results
                 .map((result) => result.value as ChildProcess)
-                .find((candidate) => candidate.spawnargs.includes("--verify"))
+                .find((candidate) => candidate.spawnargs.includes(marker))
               if (child === undefined) await new Promise((settle) => setTimeout(settle, 5))
             }
-            if (child === undefined) throw new Error("the bounded rev-parse child never spawned")
+            if (child === undefined) throw new Error(`the bounded ${marker} child never spawned`)
             const stubbed = child
             if (lifetime === "standalone") {
               // The group route THROWS: process.kill(-pgid) fails for a reason other than "already gone".

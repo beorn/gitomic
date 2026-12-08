@@ -425,13 +425,13 @@ describe("remote: one atomic push, one fetch", () => {
     }
   })
 
-  test("one git process per publish, local and remote", async () => {
+  test("a warm local publish starts no git process; a remote publish starts one", async () => {
     const pair = await remotePair()
     try {
       const backend = createShellBackend()
       const one = await workCommit(pair.local.repo, backend, "one")
       const publish = backend.publish as NonNullable<GitomicBackend["publish"]>
-      // Warm the per-repository probes so the count is the publish alone.
+      // Warm the per-repository probes and the kept ref writer (42107) so the count is the publish alone.
       await publish(pair.local.repo, [{ ref: "refs/heads/warm", expect: ZERO, oid: one }])
       await publish(pair.local.repo, [{ ref: "refs/heads/warm", expect: ZERO, oid: one }], "origin")
 
@@ -440,7 +440,8 @@ describe("remote: one atomic push, one fetch", () => {
         { ref: "refs/heads/a", expect: ZERO, oid: one },
         { ref: "refs/heads/b", expect: ZERO, oid: one },
       ])
-      expect(gitSpawns(spy)).toBe(1)
+      expect(gitSpawns(spy)).toBe(0)
+      // The remote publish stays one atomic push.
       spy.mockClear()
       await publish(
         pair.local.repo,

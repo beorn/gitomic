@@ -521,7 +521,6 @@ describe("shell backend failure boundaries", { concurrent: false }, () => {
   /** @failure Git sync flags alone leave newly written object and ref directory entries outside the acknowledged syncs. */
   test("syncs object and ref directories as well as configuring durable Git writes", async () => {
     const fixture = await createBareRepo()
-    const previousTrace = process.env.GIT_TRACE2_EVENT
     const synced: string[] = []
     let failSyncAt: string | undefined
     const originalOpen = fs.promises.open.bind(fs.promises)
@@ -538,8 +537,8 @@ describe("shell backend failure boundaries", { concurrent: false }, () => {
     try {
       const trace = join(fixture.repo, "write-durability-trace.json")
       // Traced from the store's first Git process: the kept processes (42107) start once and serve both writes.
-      const backend = createShellBackend({ baseEnv: { ...process.env, GIT_TRACE2_EVENT: trace } })
-      const store = await open({ repo: fixture.repo, ref: "main", writer: "durable-writer", backend })
+      const traced = createShellBackend({ baseEnv: { ...process.env, GIT_TRACE2_EVENT: trace } })
+      const store = await open({ repo: fixture.repo, ref: "main", writer: "durable-writer", backend: traced })
       await store.transact(async (map) => map.set("obsolete", "remove me"), "seed deletion")
       const base = await store.head()
       synced.length = 0
@@ -660,8 +659,6 @@ describe("shell backend failure boundaries", { concurrent: false }, () => {
       expect(await git(kept.repo, "for-each-ref", "refs/gitomic/fetch/")).toBe("")
     } finally {
       openSpy.mockRestore()
-      if (previousTrace === undefined) delete process.env.GIT_TRACE2_EVENT
-      else process.env.GIT_TRACE2_EVENT = previousTrace
       await fixture.cleanup()
     }
   })

@@ -304,9 +304,9 @@ export function createShellRuntime(options: ShellBackendOptions = {}): {
       return parseCommit(oid, (await catObject(await resolveGitDir(repo), oid, "commit")).body)
     },
     readTree: async (repo, commit, prefix) => readTree(await resolveGitDir(repo), commit, prefix),
-    readTreeExact: async (repo, commit, path) => readTreeExact(await resolveGitDir(repo), commit, path, baseEnv),
+    readTreeExact: async (repo, commit, path) => readTreeExact(await resolveGitDir(repo), commit, path),
     readTreeDiff: async (repo, from, to) => readTreeDiff(await resolveGitDir(repo), from, to, baseEnv),
-    readBlobs: async (repo, oids) => readBlobs(await resolveGitDir(repo), oids, baseEnv),
+    readBlobs: async (repo, oids) => readBlobs(await resolveGitDir(repo), oids),
     // A completed commit is unreferenced until the compare-and-swap below adopts
     // it. Gitomic writes NO ref to protect that window: Git's default gc grace
     // (`gc.pruneExpire = 2.weeks.ago`) already covers a gap that is milliseconds
@@ -1283,7 +1283,11 @@ type RawTreeEntry = {
   readonly name: Buffer
 }
 
-/** A tree object's entries, in the tree's own order. Object ids are as wide as the tree's own. */
+/**
+ * A tree object's entries, in the tree's own order, each read as Git reads it (tree-walk.c `decode_tree_entry`): the
+ * octal mode canonicalized as `canon_mode` does, so a mode an older writer left (100664, 40000) reads as `ls-tree`
+ * prints it. Object ids are as wide as the tree's own.
+ */
 function parseTree(oid: Oid, body: Buffer): RawTreeEntry[] {
   const width = oid.length / 2
   const entries: RawTreeEntry[] = []
@@ -1292,7 +1296,8 @@ function parseTree(oid: Oid, body: Buffer): RawTreeEntry[] {
     const nul = space < 0 ? -1 : body.indexOf(0, space + 1)
     if (space < 0 || nul < 0 || nul + 1 + width > body.length)
       throw new Error(`git tree ${oid} is malformed at byte ${at}`)
-    const mode = body.toString("latin1", at, space).padStart(6, "0")
+    if (nul === space + 1) throw new Error(`git tree ${oid} holds an empty file name at byte ${at}`)
+    const mode = canonicalMode(oid, body.toString("latin1", at, space))
     const type = mode === "040000" ? "tree" : mode === "160000" ? "commit" : "blob"
     entries.push({
       mode,
@@ -1303,6 +1308,28 @@ function parseTree(oid: Oid, body: Buffer): RawTreeEntry[] {
     at = nul + 1 + width
   }
   return entries
+}
+
+/**
+ * Git's `parse_mode` then `canon_mode`: octal digits into a 16-bit mode, then a regular file is 100755 when its
+ * owner may execute it and 100644 otherwise, a symlink 120000, a directory 040000, and anything else a gitlink.
+ */
+function canonicalMode(oid: Oid, raw: string): string {
+  if (!/^[0-7]+$/.test(raw)) throw new Error(`git tree ${oid} holds a malformed mode ${JSON.stringify(raw)}`)
+  let mode = 0
+  for (const digit of raw) mode = ((mode << 3) + Number(digit)) & 0xffff
+  const format = mode & 0o170000
+  const canonical =
+    format === 0o100000
+      ? mode & 0o100
+        ? 0o100755
+        : 0o100644
+      : format === 0o120000
+        ? 0o120000
+        : format === 0o040000
+          ? 0o040000
+          : 0o160000
+  return canonical.toString(8).padStart(6, "0")
 }
 
 /** A commit's root tree and committer time, from its own bytes. */
@@ -1684,12 +1711,7 @@ async function readTree(repo: string, commit: Oid, prefix?: string): Promise<Tre
  * `undefined` too; a non-tree entry's mode is narrowed and refused by name through the same `assertTreeEntryMode`
  * boundary readTree uses.
  */
-async function readTreeExact(
-  repo: string,
-  commit: Oid,
-  path: string,
-  baseEnv?: NodeJS.ProcessEnv,
-): Promise<TreeEntry | undefined> {
+async function readTreeExact(repo: string, commit: Oid, path: string): Promise<TreeEntry | undefined> {
   const normalized = normalizePath(path)
   const cut = normalized.lastIndexOf("/")
   const name = Buffer.from(normalized.slice(cut + 1), "utf8")
@@ -1774,12 +1796,8 @@ async function readTreeDiff(
   return sortTreeChanges(changes)
 }
 
-/** One `cat-file --batch` for the distinct oids; a missing object or a non-blob fails naming the oid. */
-async function readBlobs(
-  repo: string,
-  oids: readonly Oid[],
-  baseEnv?: NodeJS.ProcessEnv,
-): Promise<ReadonlyMap<Oid, BlobValue>> {
+/** One request to the kept `cat-file --batch` for the distinct oids; a missing object or a non-blob fails naming the oid. */
+async function readBlobs(repo: string, oids: readonly Oid[]): Promise<ReadonlyMap<Oid, BlobValue>> {
   const distinct = [...new Set(oids)]
   if (distinct.length === 0) return new Map()
   for (const oid of distinct) validateOid(oid, "readBlobs needs valid Git object ids")
@@ -2112,7 +2130,7 @@ async function buildTree(
     throw new TreePathCollision(path(raw), path(`${raw}/${first}`))
   }
 
-  // Bottom-up: one mktree per depth writes every non-empty rebuilt directory of that depth.
+  // Bottom-up: one request to the kept mktree per depth writes every non-empty rebuilt directory of that depth.
   const levels = byTreeDepth(rebuilt)
   const written: Oid[] = []
   for (let depth = levels.length - 1; depth >= 0; depth--) {
@@ -2265,10 +2283,10 @@ type WrittenObjects = { readonly commit: Oid; readonly trees: readonly Oid[]; re
 /**
  * Sync the loose tree files 39555 found unsynced, then every written object's name, before any ref adopts them.
  *
- * `hash-object -w` (blobs, the commit) and `commit-tree` sync their own files under `core.fsync`; `mktree -z --batch`
- * writes a tree object WITHOUT syncing it, and the directory syncs below make only its name durable. So each tree this
- * write made is fsynced here by name, then every new object's directory, then `objects` itself. The objects are the
- * ones the write itself answered (42107): no history walk looks for them again.
+ * `hash-object -w` (blobs, the commit) and `commit-tree -S` (a signed commit) sync their own files under
+ * `core.fsync`; `mktree -z --batch` writes a tree object WITHOUT syncing it, and the directory syncs below make only its
+ * name durable. So each tree this write made is fsynced here by name, then every new object's directory, then
+ * `objects` itself. The objects are the ones the write itself answered (42107): no history walk looks for them again.
  */
 async function syncCommitDirectories(repo: string, written: WrittenObjects): Promise<void> {
   if (process.platform !== "linux") return

@@ -7,7 +7,7 @@ import { join } from "node:path"
 
 import { describe, expect, test } from "vitest"
 
-import { createShellBackend, open } from "../src/index.js"
+import { createShellBackend, open, type GitomicBackend } from "../src/index.js"
 import { createBareRepo, git } from "./helpers/git.js"
 
 describe("gitomic public transaction contract", () => {
@@ -105,34 +105,41 @@ describe("gitomic public transaction contract", () => {
     }
   })
 
-  test("batches object reads into one cat-file process per snapshot", async () => {
+  test("batches object reads into one request per snapshot, all on one kept cat-file process", async () => {
     const fixture = await createBareRepo()
-    const previousTrace = process.env.GIT_TRACE2_EVENT
     try {
-      const store = await open({ repo: fixture.repo, ref: "main", writer: "worker-a" })
+      // Traced from the store's first Git process: the kept reader (42107) serves the seed and the snapshot alike.
+      const trace = join(fixture.repo, "gitomic-trace.json")
+      const shell = createShellBackend({ baseEnv: { ...process.env, GIT_TRACE2_EVENT: trace } })
+      const blobReads: string[][] = []
+      const backend: GitomicBackend = {
+        ...shell,
+        readBlobs: (repo, oids) => {
+          blobReads.push([...oids])
+          return shell.readBlobs(repo, oids)
+        },
+      }
+      const store = await open({ repo: fixture.repo, ref: "main", writer: "worker-a", backend })
       const committed = await store.transact(async (map) => {
         map.set("first.md", "first")
         map.set("second.md", "second")
       }, "add two files")
-      const trace = join(fixture.repo, "gitomic-trace.json")
-      process.env.GIT_TRACE2_EVENT = trace
+      blobReads.length = 0
 
-      const catFileStarts = async (): Promise<number> =>
-        (await readFile(trace, "utf8"))
-          .trim()
-          .split("\n")
-          .map((line) => JSON.parse(line) as { event?: string; argv?: string[] })
-          .filter((event) => event.event === "start" && event.argv?.includes("cat-file")).length
       const snapshot = store.at(committed.oid)
       // The listing alone answers keys: no blob is read for it.
       expect(await snapshot.keys()).toEqual(["first.md", "second.md"])
-      expect(await catFileStarts()).toBe(0)
-      // Two values asked for together are one cat-file --batch.
+      expect(blobReads).toEqual([])
+      // Two values asked for together are one request.
       expect(await Promise.all([snapshot.get("first.md"), snapshot.get("second.md")])).toEqual(["first", "second"])
-      expect(await catFileStarts()).toBe(1)
+      expect(blobReads.map((oids) => oids.length)).toEqual([2])
+      const catFileStarts = (await readFile(trace, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { event?: string; argv?: string[] })
+        .filter((event) => event.event === "start" && event.argv?.includes("cat-file"))
+      expect(catFileStarts).toHaveLength(1)
     } finally {
-      if (previousTrace === undefined) delete process.env.GIT_TRACE2_EVENT
-      else process.env.GIT_TRACE2_EVENT = previousTrace
       await fixture.cleanup()
     }
   })

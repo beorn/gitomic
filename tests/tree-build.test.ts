@@ -142,25 +142,34 @@ describe("the shell backend builds a commit's tree from the touched directories 
       const parent = await seedTree(fixture.repo, fixture.initial, files)
       const realGit = execFileSync("sh", ["-c", "command -v git"]).toString().trim()
       const log = join(wrapperDir, "argv.log")
+      // The kept reader (42107) takes the names it reads on stdin, so the wrapper keeps a copy of that too.
+      const asked = join(wrapperDir, "asked.log")
       const wrapper = join(wrapperDir, "git")
-      await writeFile(wrapper, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexec '${realGit}' "$@"\n`)
+      await writeFile(
+        wrapper,
+        [
+          "#!/bin/sh",
+          `printf '%s\\n' "$*" >> '${log}'`,
+          `case " $* " in *" cat-file --batch "*) tee -a '${asked}' | '${realGit}' "$@"; exit $? ;; esac`,
+          `exec '${realGit}' "$@"`,
+          "",
+        ].join("\n"),
+      )
       await chmod(wrapper, 0o755)
       const backend: GitomicBackend = createShellBackend({ gitExecutable: wrapper })
       const change = input(parent, [["pm/area-2/bead-7.md", "edited\n"]])
       const built = await treeOf(fixture.repo, await backend.writeCommit(fixture.repo, change))
       expect(built).toBe(await indexRouteTree(fixture.repo, change))
       const commands = (await readFile(log, "utf8")).split("\n").filter(Boolean)
-      expect(commands.filter((line) => /(^| )(read-tree|update-index|write-tree)( |$)/u.test(line))).toEqual([])
-      // Only the touched directories are listed, each by its own tree id, never recursively (@cto 6c9330ac).
-      const listed = commands.filter((line) => / ls-tree( |$)/u.test(line))
-      expect(listed.filter((line) => / -r( |$)/u.test(line))).toEqual([])
+      expect(commands.filter((line) => /(^| )(read-tree|update-index|write-tree|ls-tree)( |$)/u.test(line))).toEqual([])
+      // Only the touched directories are read, each by its own tree id, once, never recursively (@cto 6c9330ac):
+      // the parent commit, then its root tree, then one tree per level down to the changed path.
       const touched = [
         await treeOf(fixture.repo, parent),
         await git(fixture.repo, "rev-parse", `${parent}:pm`),
         await git(fixture.repo, "rev-parse", `${parent}:pm/area-2`),
       ]
-      expect(listed.map((line) => line.split(" ").at(-1)).sort()).toEqual([...touched].sort())
-      for (const line of listed) expect(line).toContain("--full-tree")
+      expect((await readFile(asked, "utf8")).split("\n").filter(Boolean)).toEqual([parent, ...touched])
     } finally {
       // raw-delete-allow: a test's own mkdtemp scratch; gitomic is standalone and takes no removely dependency
       await rm(wrapperDir, { recursive: true, force: true })

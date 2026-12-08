@@ -181,9 +181,16 @@ describe("author and committer are data, identical on every backend", () => {
         .split("\n")
         .map((line) => JSON.parse(line) as { event?: string; argv?: string[] })
         .filter((entry) => entry.event === "start")
-      expect(starts.filter((entry) => entry.argv?.includes("commit-tree"))).toHaveLength(2)
-      // The tree builder reads modes with ls-tree and writes trees with mktree, both under the selected environment.
-      expect(starts.some((entry) => entry.argv?.includes("ls-tree"))).toBe(true)
+      // Both commits are gitomic's own bytes, written by the one kept commit writer (42107): no commit-tree, so no
+      // Git identity lookup, and the ambient names above never reach a commit.
+      const commitWriters = starts.filter(
+        (entry) => entry.argv?.includes("hash-object") && entry.argv[entry.argv.indexOf("-t") + 1] === "commit",
+      )
+      expect(commitWriters).toHaveLength(1)
+      expect(starts.filter((entry) => entry.argv?.includes("commit-tree"))).toHaveLength(0)
+      // The tree builder reads trees with the kept cat-file and writes them with the kept mktree, and history reads
+      // with rev-list, all under the selected environment.
+      expect(starts.some((entry) => entry.argv?.includes("cat-file"))).toBe(true)
       expect(starts.some((entry) => entry.argv?.includes("mktree"))).toBe(true)
       expect(starts.some((entry) => entry.argv?.includes("rev-list"))).toBe(true)
     } finally {

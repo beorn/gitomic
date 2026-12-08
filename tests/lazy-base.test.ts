@@ -220,15 +220,15 @@ describe("the shell backend on a 2,000-file tree", () => {
   test("an apply lists the tree once and cat-files only the touched blobs; keys and has still see every path", async () => {
     const fixture = await createBareRepo()
     try {
-      const recorded = recordReads(createShellBackend())
+      // Traced from the store's first Git process: the kept reader (42107) starts once and serves every read.
+      traceDir = await mkdtemp(join(tmpdir(), "gitomic-trace-"))
+      const trace = join(traceDir, "git-trace.log")
+      const recorded = recordReads(createShellBackend({ baseEnv: { ...process.env, GIT_TRACE: trace } }))
       const store = await open({ repo: fixture.repo, ref: "main", writer: "worker", backend: recorded.backend })
       const parent = await seedNotes(store, 2_000)
       const snapshot = store.at(parent)
       const expects = await Promise.all([7, 8].map((index) => snapshot.oid(notePath(index))))
       recorded.reset()
-      traceDir = await mkdtemp(join(tmpdir(), "gitomic-trace-"))
-      const trace = join(traceDir, "git-trace.log")
-      process.env.GIT_TRACE = trace
 
       let keysSeen = 0
       let hasSeen = false
@@ -248,7 +248,6 @@ describe("the shell backend on a 2,000-file tree", () => {
           },
         },
       )
-      delete process.env.GIT_TRACE
 
       expect(committed.retries).toBe(0)
       expect(recorded.treeCalls).toEqual([parent])
@@ -258,8 +257,9 @@ describe("the shell backend on a 2,000-file tree", () => {
       expect(keysSeen).toBe(1_999)
       expect(hasSeen).toBe(true)
       const traced = await readFile(trace, "utf8")
-      const catFileBatches = traced.split("\n").filter((line) => line.includes("cat-file --batch")).length
-      expect(catFileBatches).toBe(1)
+      // One reader for the whole store: the seed, the listing and the touched blobs all went through it.
+      const readers = traced.split("\n").filter((line) => /cat-file --batch($| )/u.test(line)).length
+      expect(readers).toBe(1)
     } finally {
       await fixture.cleanup()
     }

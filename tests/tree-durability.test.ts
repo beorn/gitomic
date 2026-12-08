@@ -28,7 +28,7 @@ afterEach(async () => {
 const straceAvailable = spawnSync("strace", ["-V"], { stdio: "ignore" }).status === 0
 
 /** One traced line: `pid HH:MM:SS.micro name(args...) = result` under `strace -tt`. */
-const LINE = /^(\d+)\s+([\d:.]+)\s+(fsync|link|rename|execve)\((.*)$/u
+const LINE = /^(\d+)\s+([\d:.]+)\s+(fsync|link|rename)\((.*)$/u
 /** Git names a loose object by linking its temporary file: `link("<tmp>", "<final>")`. */
 const LINKAGE = /^"([^"]*)", "([^"]*)"\)/u
 const DECORATED_FD = /^\d+<([^>]*)>/u
@@ -44,14 +44,13 @@ type Trace = Readonly<{
   fsyncs: ReadonlyArray<{ at: number; path: string }>
   /** Each link, which is how a loose object's temporary file becomes its object id. */
   links: ReadonlyArray<{ at: number; from: string; to: string }>
-  /** When the `update-ref` that lands the commit started, so every object write must precede it. */
+  /** When Git renamed its lock file onto the ref, the moment the ref names the commit: every object write precedes it. */
   refSwapAt: number | undefined
 }>
 
-const parseTrace = (text: string, ref: string, commit: string): Trace => {
+const parseTrace = (text: string, ref: string): Trace => {
   const fsyncs: Array<{ at: number; path: string }> = []
   const links: Array<{ at: number; from: string; to: string }> = []
-  let refSwapAt: number | undefined
   for (const line of text.split("\n")) {
     const match = LINE.exec(line)
     if (match === null) continue
@@ -68,17 +67,17 @@ const parseTrace = (text: string, ref: string, commit: string): Trace => {
       if (linked !== null) links.push({ at, from: linked[1] as string, to: linked[2] as string })
       continue
     }
-    // The commit's own ref CAS: the `update-ref` naming this exact ref and commit.
-    if (rest.includes(`"update-ref"`) && rest.includes(`"${ref}"`) && rest.includes(commit)) {
-      refSwapAt = refSwapAt === undefined ? at : Math.min(refSwapAt, at)
-    }
   }
-  return { fsyncs, links, refSwapAt }
+  // The commit's own ref CAS lands when Git renames `<ref>.lock` onto the ref. The kept `update-ref --stdin` (42107)
+  // takes the ref and the commit on stdin, so its argv names neither: the rename is the moment that counts anyway.
+  const swaps = links.filter(({ from, to }) => to.endsWith(`/${ref}`) && from === `${to}.lock`).map(({ at }) => at)
+  return { fsyncs, links, refSwapAt: swaps.length === 0 ? undefined : Math.min(...swaps) }
 }
 
 describe.skipIf(!straceAvailable)("commit durability (hh 39555)", () => {
   test("syncs every new loose object file before the ref compare-and-swap", async () => {
-    const fixture = await createBareRepo()
+    // A files ref store, whose ref lands as one rename the trace shows.
+    const fixture = await createBareRepo({ refFormat: "files" })
     cleanups.push(fixture.cleanup)
     const root = await mkdtemp(join(tmpdir(), "gitomic-tree-durability-"))
     roots.push(root)
@@ -88,7 +87,7 @@ describe.skipIf(!straceAvailable)("commit durability (hh 39555)", () => {
     const witness = join(import.meta.dirname, "fixtures", "tree-durability-witness.ts")
     const traced = spawnSync(
       "strace",
-      // `-s`/`-v`: without them strace elides long argument arrays, and the ref CAS would read as `...`.
+      // `-s`/`-v`: without them strace elides long paths, and a link or rename would read as `...`.
       [
         "-f",
         "-y",
@@ -97,7 +96,7 @@ describe.skipIf(!straceAvailable)("commit durability (hh 39555)", () => {
         "4096",
         "-v",
         "-e",
-        "trace=fsync,rename,link,linkat,execve",
+        "trace=fsync,rename,link,linkat",
         "-o",
         tracePath,
         // The witness imports Gitomic's TypeScript sources, so it runs under Bun like the other fixtures do.
@@ -127,7 +126,7 @@ describe.skipIf(!straceAvailable)("commit durability (hh 39555)", () => {
     for (const id of added) if ((await git(fixture.repo, "cat-file", "-t", id)) === "tree") trees.push(id)
     expect(trees.length, "the witness change must write several trees").toBeGreaterThan(6)
 
-    const trace = parseTrace(readFileSync(tracePath, "utf8"), ref, commit)
+    const trace = parseTrace(readFileSync(tracePath, "utf8"), ref)
     const refSwapAt = trace.refSwapAt
     expect(refSwapAt, "the trace must show the ref compare-and-swap").toBeDefined()
     // A file's content is durable only once it was fsynced; the link gives the temporary file its object id, and the
