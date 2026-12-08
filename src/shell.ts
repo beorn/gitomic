@@ -870,9 +870,9 @@ type KeptCommand = keyof typeof KEPT_COMMANDS
 
 /** One request's answer, read from the process it was written to: whole lines and counted bytes. */
 type KeptAnswer = {
-  /** The next line, without its newline. Throws {@link GitProcessEnded} once the process ended. */
+  /** The next line, without its newline; throws {@link GitSignaled} or {@link GitProcessEnded} once it ended. */
   line(): Promise<Buffer>
-  /** The next `count` bytes. Throws {@link GitProcessEnded} once the process ended short of them. */
+  /** The next `count` bytes. Throws {@link GitSignaled} or {@link GitProcessEnded} once it ended short of them. */
   bytes(count: number): Promise<Buffer>
 }
 
@@ -992,9 +992,13 @@ class KeptProcess {
   }
 
   answer(command: string): KeptAnswer {
-    const ended = (): GitProcessEnded => {
+    const ended = (): GitSignaled | GitProcessEnded => {
       const { code, signal, cause } = this.ended as NonNullable<KeptProcess["ended"]>
-      return new GitProcessEnded(command, code, signal, this.stderr, cause === undefined ? undefined : { cause })
+      const options = cause === undefined ? undefined : { cause }
+      // A signal ends a kept process as it ends a one-shot one: hosts match GitSignaled to tell their own stop
+      // (SIGTERM, SIGINT) from a failure, so the kept path must not name it differently.
+      if (signal !== null) return new GitSignaled(command, signal, this.stderr, options)
+      return new GitProcessEnded(command, code, this.stderr, options)
     }
     return {
       line: async () => {
@@ -1556,7 +1560,7 @@ async function refTransaction(repo: string, commands: readonly string[]): Promis
       return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), code: 0 }
     })
   } catch (error) {
-    if (error instanceof GitProcessEnded && error.signal === null && error.code !== null && error.code !== 0) {
+    if (error instanceof GitProcessEnded && error.code !== null && error.code !== 0) {
       return { stdout: Buffer.alloc(0), stderr: Buffer.from(error.stderr, "utf8"), code: error.code }
     }
     throw error

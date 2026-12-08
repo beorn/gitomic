@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url"
 import { afterEach, describe, expect, test, vi } from "vitest"
 
 import { main } from "../src/bin.js"
-import { GitProcessEnded, open } from "../src/index.js"
+import { GitProcessEnded, GitSignaled, open } from "../src/index.js"
 import { createShellBackend, createShellRuntime, inKeptSession, parseRefLockFailures } from "../src/shell.js"
 import { createBareRepo, git } from "./helpers/git.js"
 
@@ -194,7 +194,7 @@ describe("kept Git processes (42107)", () => {
       (error: unknown) => error,
     )
     expect(failure).toBeInstanceOf(GitProcessEnded)
-    expect(failure).toMatchObject({ code: 3, signal: null })
+    expect(failure).toMatchObject({ code: 3 })
     expect((failure as GitProcessEnded).command).toContain("cat-file")
     expect((failure as GitProcessEnded).stderr).toContain("simulated reader death")
 
@@ -202,7 +202,40 @@ describe("kept Git processes (42107)", () => {
     expect(spawned("cat-file", "--batch")).toHaveLength(2)
   })
 
-  test("a ref writer killed inside a transaction fails it with GitProcessEnded; the ref is untouched and the retry lands", async () => {
+  test("a reader stopped by SIGTERM inside a request fails it with GitSignaled, as a one-shot Git stopped by a signal does", async () => {
+    const fixture = await store()
+    const dir = scratch()
+    // A reader that answers each name with a one-shot `cat-file --batch`, and is stopped by SIGTERM when asked for
+    // refs/heads/stop: what a host's graceful stop does to its Git children. Hosts match GitSignaled to tell that
+    // stop from a failure (km's daemon matches its SIGTERM), so a kept process must fail the same way.
+    const wrapper = writeWrapper(dir, [
+      'case " $* " in',
+      '*" cat-file --batch "*)',
+      "  while IFS= read -r name; do",
+      '    if [ "$name" = refs/heads/stop ]; then kill -TERM $$; fi',
+      `    printf '%s\\n' "$name" | '${realGit}' "$@" || exit $?`,
+      "  done",
+      "  exit 0 ;;",
+      "esac",
+      `exec '${realGit}' "$@"`,
+    ])
+    const spawned = watchSpawns()
+    const runtime = runtimeFor({ gitExecutable: wrapper })
+    expect(await runtime.backend.head(fixture.repo, "refs/heads/main")).toBe(fixture.initial)
+
+    const failure = await runtime.backend.head(fixture.repo, "refs/heads/stop").then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+    expect(failure).toBeInstanceOf(GitSignaled)
+    expect(failure).toMatchObject({ signal: "SIGTERM" })
+    expect((failure as GitSignaled).command).toContain("cat-file")
+
+    expect(await runtime.backend.head(fixture.repo, "refs/heads/main")).toBe(fixture.initial)
+    expect(spawned("cat-file", "--batch")).toHaveLength(2)
+  })
+
+  test("a ref writer killed inside a transaction fails it with GitSignaled; the ref is untouched and the retry lands", async () => {
     const fixture = await store()
     const dir = scratch()
     const died = join(dir, "died")
@@ -222,8 +255,9 @@ describe("kept Git processes (42107)", () => {
       () => undefined,
       (error: unknown) => error,
     )
-    expect(failure).toBeInstanceOf(GitProcessEnded)
+    expect(failure).toBeInstanceOf(GitSignaled)
     expect(failure).toMatchObject({ signal: "SIGKILL" })
+    expect((failure as GitSignaled).command).toContain("update-ref")
     expect(await git(fixture.repo, "rev-parse", "refs/heads/main")).toBe(fixture.initial)
     expect(locks(fixture.repo)).toEqual([])
 
