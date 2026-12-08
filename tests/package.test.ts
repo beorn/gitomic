@@ -129,7 +129,7 @@ describe("package dependency boundary", () => {
     expect(packageManifest.dependencies).toEqual({
       "@bearly/cli-process": "0.1.0",
       "@bearly/flock": "^0.2.2",
-      "@bearly/pacing": "^0.1.0",
+      "@bearly/pacing": "^0.2.0",
     })
     expect(packageManifest.optionalDependencies).toBeUndefined()
     expect(packageManifest.peerDependencies).toEqual({ "isomorphic-git": "^1.38.7" })

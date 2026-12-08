@@ -7,7 +7,7 @@
       "dependencies": {
         "@bearly/cli-process": "0.1.0",
         "@bearly/flock": "^0.2.2",
-        "@bearly/pacing": "^0.1.0",
+        "@bearly/pacing": "^0.2.0",
       },
       "devDependencies": {
         "@types/node": "26.6.11",
@@ -32,7 +32,7 @@
 
     "@bearly/flock": ["@bearly/flock@0.2.2", "", { "dependencies": { "koffi": "3.3.2" } }, "sha512-pmQ0SfqqZ1sLLQImQ3NnmfugIKHg/SC9WyAVPKSZNC1PYRw9LRhRaZrOuzzAJG35i931BG7lF5KCXBZ6FPt8Kg=="],
 
-    "@bearly/pacing": ["@bearly/pacing@0.1.0", "", {}, "sha512-t5c9YUrcZjETONe+DvjjnRtfqlNzPexR3CgFFe7sdqeWlMCVQ8e41qHl/ACHwm42wpRERRrn9dHRuZFLl9I7cg=="],
+    "@bearly/pacing": ["@bearly/pacing@0.2.0", "", {}, "sha512-3PxvuxHWpm1X5GNXE9OUQvkSk8R7UDSmUP7cavGjnS5qN43J5kh7ot7YPhLFCDtfLFk6isZH4m0YUINJa0RvHA=="],
 
     "@bearly/process-sources": ["@bearly/process-sources@0.1.0", "", {}, "sha512-FV53KkJdGgfq2/K1iuR7aFK7oqKTdQDzxLDhAHyD3UnWQ6TfDzVdtzmHaNsasgSxgO2HGbv1Ah4i4QEnS4f1Zw=="],
 
