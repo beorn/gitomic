@@ -110,7 +110,7 @@ function remoteFixture(withStateCheckoutPolicy = false): {
   root: string
   bare: string
   checkout: string
-  landAtOrigin: (path: string, content: string) => string
+  landAtOrigin: (path: string, content: string, mode?: number) => string
 } {
   const root = mkdtempSync(join(tmpdir(), "gitomic-project-"))
   roots.push(root)
@@ -137,14 +137,14 @@ function remoteFixture(withStateCheckoutPolicy = false): {
   git(checkout, "config", "user.email", "test@example.com")
   git(checkout, "config", "user.name", "Test")
   let landerCount = 0
-  const landAtOrigin = (path: string, content: string): string => {
+  const landAtOrigin = (path: string, content: string, mode?: number): string => {
     const name = `lander-${landerCount}`
     landerCount += 1
     const lander = join(root, name)
     git(root, "clone", "-q", bare, name)
     git(lander, "config", "user.email", "lander@example.invalid")
     git(lander, "config", "user.name", "Lander")
-    writeFileSync(join(lander, path), content)
+    writeFileSync(join(lander, path), content, mode === undefined ? undefined : { mode })
     git(lander, "add", path)
     git(lander, "commit", "-qm", `land ${path}`)
     git(lander, "push", "-q", "origin", "main")
@@ -2639,6 +2639,53 @@ describe("gitomic project and checkout synchronization", () => {
       expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(landed)
       expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# first remote landing\n")
       expect(worktreeDirtyPaths(checkout)).toEqual(["bystander.md"])
+    })
+  })
+
+  // hh #42693 (@cto 444b9bad nit): the rollback gives a matching path its bytes back as Git would check them out: the
+  // file mode from the landing's tree, and a conversion attribute applied, never the raw blob through writeFileSync.
+  describe("#42693: a refused ref advance restores matching paths as Git checks them out", () => {
+    async function refusedWith(prepare: (checkout: string) => string): Promise<{ checkout: string; path: string }> {
+      const { checkout, landAtOrigin } = remoteFixture()
+      const path = prepare(checkout)
+      const landed = landAtOrigin(
+        path,
+        readFileSync(join(checkout, path), "utf8").replace(/\r\n/gu, "\n"),
+        statSync(join(checkout, path)).mode & 0o777,
+      )
+      const lock = join(checkout, ".git", "refs", "heads", "main.lock")
+      const outcome = await projectRemoteFirstFastForward({
+        repoRoot: checkout,
+        to: landed,
+        remote: "origin",
+        ref: "refs/heads/main",
+        expectedDirtyPaths: worktreeDirtyPaths(checkout),
+        beforeRefAdvance: () => writeFileSync(lock, ""),
+      })
+      rmSync(lock, { force: true })
+      expect(outcome.kind, JSON.stringify(outcome)).toBe("ref-advance-refused")
+      expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("")
+      return { checkout, path }
+    }
+
+    test("an executable path comes back executable", async () => {
+      const { checkout, path } = await refusedWith((checkout) => {
+        writeFileSync(join(checkout, "tool.sh"), "#!/bin/sh\necho hi\n", { mode: 0o755 })
+        return "tool.sh"
+      })
+      expect(statSync(join(checkout, path)).mode & 0o111).not.toBe(0)
+    })
+
+    test("a path under eol=crlf comes back with CRLF, as checkout writes it", async () => {
+      const { checkout, path } = await refusedWith((checkout) => {
+        writeFileSync(join(checkout, ".gitattributes"), "*.txt eol=crlf\n")
+        git(checkout, "add", ".gitattributes")
+        git(checkout, "commit", "-qm", "eol attribute")
+        git(checkout, "push", "-q", "origin", "main")
+        writeFileSync(join(checkout, "note.txt"), "one\r\ntwo\r\n")
+        return "note.txt"
+      })
+      expect(readFileSync(join(checkout, path), "utf8")).toBe("one\r\ntwo\r\n")
     })
   })
 
