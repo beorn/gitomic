@@ -16,6 +16,7 @@ import {
   indexWritesPath,
   journalIndexWrite,
   pruneIndexJournal,
+  readIndexJournal,
 } from "../src/index-journal.ts"
 
 const roots: string[] = []
@@ -95,5 +96,31 @@ describe("#42693: the real-index write journal", () => {
     expect(() => journalIndexWrite(dir, { site: "carryIndexTo", command: "read-tree -m -u" })).not.toThrow()
     const notices = said.mock.calls.map(([text]) => String(text)).filter((text) => text.includes("not journaled"))
     expect(notices.length).toBe(1)
+  })
+})
+
+describe("#42690 C: reading the journal back", () => {
+  test("absent without a day file; the newest day file's lines in order; a broken line is unreadable, naming it", () => {
+    const dir = commonDir()
+    expect(readIndexJournal(dir)).toMatchObject({ kind: "absent" })
+    const day1 = new Date("2026-12-08T23:59:00Z")
+    const day2 = new Date("2026-12-09T00:01:00Z")
+    journalIndexWrite(dir, { site: "carryIndexTo", command: "read-tree -m -u" }, day1)
+    journalIndexWrite(
+      dir,
+      { site: "stageAuthoredPaths", command: "update-index", from: "a", to: "b", paths: ["x"] },
+      day2,
+    )
+    journalIndexWrite(dir, { site: "projectFetchedCommit", command: "read-tree -m -u", from: "a", to: "b" }, day2)
+    const read = readIndexJournal(dir)
+    if (read.kind !== "read") throw new Error(JSON.stringify(read))
+    expect(read.path).toBe(indexWritesPath(dir, day2))
+    expect(read.lines.map((line) => line.site)).toEqual(["stageAuthoredPaths", "projectFetchedCommit"])
+    expect(read.lines[0]).toMatchObject({ from: "a", to: "b", paths: ["x"], pathCount: 1 })
+    writeFileSync(indexWritesPath(dir, day2), '{"schema":"index-writes/1","site":"stag', { flag: "a" })
+    const broken = readIndexJournal(dir)
+    expect(broken).toMatchObject({ kind: "unreadable", path: indexWritesPath(dir, day2) })
+    if (broken.kind !== "unreadable") throw new Error("unreachable")
+    expect(broken.error).toMatch(/^line 3: not JSON/u)
   })
 })

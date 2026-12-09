@@ -179,7 +179,7 @@ import { invalidTreePathReason, isPublicPath } from "./path.ts"
  * - `1` a runtime/data error: a read or backend failure (not-found, invalid
  *   UTF-8, exhausted retries — the subject names itself in the message) or a
  *   transport/environment projection failure (fetch-failed,
- *   ancestry-unverifiable, ref-advance-refused, wrong-branch).
+ *   ancestry-unverifiable, ref-advance-refused, wrong-branch, undo-failed).
  * - `2` a usage error (unknown verb, a missing or malformed argument or
  *   flag, a bad address). That includes a write verb addressed to a
  *   checkout (a path, or a file:// URL, of a non-bare repository) whose
@@ -1491,6 +1491,7 @@ const PROJECT_LEAVES_UNSYNCHRONIZED: {
   "fetch-failed": false,
   "ancestry-unverifiable": false,
   "ref-advance-refused": false,
+  "undo-failed": false,
 }
 
 type Attribution = { author: Ident | undefined; trailers: Trailer[] }
