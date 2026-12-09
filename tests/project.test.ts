@@ -2545,6 +2545,43 @@ describe("gitomic project and checkout synchronization", () => {
       expect(readFileSync(join(checkout, "bystander.md"), "utf8")).toBe("# local work\n")
       expect(worktreeDirtyPaths(checkout)).toEqual(["bystander.md"])
     })
+
+    // hh #42693 (@cto eecd120f): live 2026-12-09 05:40Z /hh, the ref advance failed with HEAD still at the old tip and
+    // the index left holding the landing, so every later projection refused dirt-unverifiable. The refusal must leave
+    // the index at HEAD's tree, never staged, and the next projection must still land.
+    test("a ref advance that fails on a held ref lock leaves nothing staged, and the next projection lands", async () => {
+      const { checkout, landAtOrigin } = remoteFixture()
+      writeFileSync(join(checkout, "bystander.md"), "# local work\n")
+      const tipBefore = git(checkout, "rev-parse", "HEAD")
+      const landed = landAtOrigin("tracked.md", "# first remote landing\n")
+      const lock = join(checkout, ".git", "refs", "heads", "main.lock")
+
+      const outcome = await projectRemoteFirstFastForward({
+        repoRoot: checkout,
+        to: landed,
+        remote: "origin",
+        ref: "refs/heads/main",
+        expectedDirtyPaths: ["bystander.md"],
+        beforeRefAdvance: () => writeFileSync(lock, ""),
+      })
+      rmSync(lock, { force: true })
+
+      expect(outcome.kind).toBe("ref-advance-refused")
+      expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(tipBefore)
+      expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("")
+
+      const repeat = await projectRemoteFirstFastForward({
+        repoRoot: checkout,
+        to: landed,
+        remote: "origin",
+        ref: "refs/heads/main",
+        expectedDirtyPaths: ["bystander.md"],
+      })
+      expect(repeat.ok, "error" in repeat ? repeat.error : "").toBe(true)
+      expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(landed)
+      expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# first remote landing\n")
+      expect(worktreeDirtyPaths(checkout)).toEqual(["bystander.md"])
+    })
   })
 
   describe("CLI project exit codes", () => {
