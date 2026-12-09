@@ -1807,6 +1807,8 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
         baseEnv,
       )
     } catch (error) {
+      // hh #42693: the authored paths were staged above; a refusal here puts them back (the sibling exits do too).
+      const rollback = unstageAuthoredPaths(repoRoot, from, stagedPaths, baseEnv, normalized, to)
       return {
         ok: false,
         kind: "dirt-unverifiable",
@@ -1818,7 +1820,8 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
             authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? from,
             to,
             baseEnv,
-          ),
+          ) +
+          (rollback === undefined ? "" : `; authored rollback failed: ${rollback}`),
       }
     }
   }
@@ -2267,6 +2270,8 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
         new Set(ownWrites),
       )
     } catch (error) {
+      // hh #42693: the authored paths were staged above; a refusal here puts them back (the sibling exits do too).
+      const rollback = unstageAuthoredPaths(repoRoot, localTip, stagedPaths, undefined, normalized, to)
       return {
         ok: false,
         kind: "dirt-unverifiable",
@@ -2277,7 +2282,8 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
             localTip,
             authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? localTip,
             to,
-          ),
+          ) +
+          (rollback === undefined ? "" : `; authored rollback failed: ${rollback}`),
       }
     }
   }
@@ -2325,13 +2331,14 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
   request.beforeRefAdvance?.()
   const advanced = git(repoRoot, ["update-ref", ref, to, localTip])
   if (advanced.status !== 0) {
+    const restored = restoreCheckoutToRef(repoRoot, ref, to, stagedPaths)
     return {
       ok: false,
       kind: "ref-advance-refused",
       error:
-        `${ref} in the checkout ${repoRoot} moved between the ancestry check and the fast-forward ` +
-        `(${gitDetail(advanced)}). The index may already hold ${to}; nothing was overwritten, and projecting ` +
-        `again from the current state is safe.`,
+        `${ref} in the checkout ${repoRoot} could not be advanced from ${localTip} to ${to} after the checkout ` +
+        `merge (${gitDetail(advanced)}); ${restored}. Nothing was overwritten, and projecting again from the ` +
+        `current state is safe.`,
     }
   }
   const verified = synchronizeCheckoutToCommit({
@@ -2770,6 +2777,50 @@ function clearCapturedPaths(repoRoot: string, localTip: string, captures: readon
  * the following read-tree's call: it weighs the refreshed index and refuses loudly on its own, so this refresh's
  * own status is not consulted.
  */
+/**
+ * hh #42693 (@cto eecd120f): a projection that merged the landing into the index and worktree, then could not move
+ * the ref, must not leave the landing STAGED over the ref's tree: every later projection reads that index as
+ * unverifiable dirt and refuses (live 2026-12-09 05:40Z, /hh). Resetting the index alone is not enough: the landed
+ * bytes left on disk then read as an uncommitted edit and the next projection still refuses (measured in the test).
+ * So Git's own two-way merge takes the index and worktree together from `to` back to the ref's CURRENT tip (it
+ * refuses rather than overwrite a local edit), and the authored paths, whose bytes the writer had on disk before this
+ * projection, get those bytes back unstaged: the checkout is as it was before, or at the ref's newer tip.
+ */
+function restoreCheckoutToRef(repoRoot: string, ref: string, to: string, authoredPaths: readonly string[]): string {
+  const tip = git(repoRoot, readonlyArgs(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]))
+  if (tip.status !== 0 || tip.stdout === "") {
+    return `the checkout could NOT be put back: ${ref} does not resolve (${gitDetail(tip)}); the index may hold ${to} staged`
+  }
+  const staged = git(repoRoot, readonlyArgs(["diff-index", "--cached", "--name-only", "-z", tip.stdout, "--"]))
+  const paths = staged.status === 0 ? staged.stdout.split("\0").filter((path) => path !== "") : undefined
+  if (paths !== undefined && paths.length === 0) return `the index already matches ${ref} (${tip.stdout})`
+  const back = git(repoRoot, ["read-tree", "-m", "-u", to, tip.stdout])
+  if (back.status !== 0) {
+    return `the checkout could NOT be put back to ${ref} (${tip.stdout}): ${gitDetail(back)}; the index may hold ${to} staged`
+  }
+  const unrestored: string[] = []
+  for (const path of authoredPaths) {
+    const present = git(repoRoot, readonlyArgs(["cat-file", "-e", `${to}:${path}`])).status === 0
+    try {
+      if (present) writeFileSync(join(repoRoot, path), readGitBlob(repoRoot, `${to}:${path}`))
+      else rmSync(join(repoRoot, path), { force: true })
+    } catch (error) {
+      unrestored.push(`${path} (${error instanceof Error ? error.message : String(error)})`)
+    }
+  }
+  const shown =
+    paths === undefined
+      ? "its staged paths could not be listed"
+      : `unstaging ${paths.length} path(s): ${paths.slice(0, 5).join(", ")}${paths.length > 5 ? ` and ${paths.length - 5} more` : ""}`
+  return (
+    `the checkout was put back to ${ref} (${tip.stdout}), ${shown}` +
+    (authoredPaths.length === 0
+      ? ""
+      : `; the writer's bytes for ${authoredPaths.length} authored path(s) stay on disk, unstaged`) +
+    (unrestored.length === 0 ? "" : `; could NOT restore ${unrestored.join("; ")}`)
+  )
+}
+
 function refreshClearedPaths(repoRoot: string, captures: readonly CapturedPath[]): void {
   if (captures.length === 0) return
   git(repoRoot, ["update-index", "--refresh", "--", ...captures.map((capture) => capture.path)])

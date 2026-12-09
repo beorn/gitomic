@@ -1402,6 +1402,63 @@ describe("gitomic project and checkout synchronization", () => {
         expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# the in-flight write\n")
       })
 
+      // hh #42693 (@cto eecd120f): the live shape. Recovery staged the writer's own path, merged, then the ref advance
+      // failed (a held ref lock): the landing must not stay staged, and the writer's bytes must stay on disk, unstaged.
+      test("a ref advance refused after recovery staged the in-flight path leaves it unstaged, bytes on disk", async () => {
+        const { checkout, head, inFlight } = inFlightCheckout()
+        const lock = join(checkout, ".git", "refs", "heads", "main.lock")
+        const result = await projectCheckout({
+          repoRoot: checkout,
+          recovery: true,
+          inFlight,
+          beforeRefAdvance: () => writeFileSync(lock, ""),
+        })
+        rmSync(lock, { force: true })
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: false, kind: "ref-advance-refused" })
+        expect(git(checkout, "rev-parse", "HEAD")).toBe(head)
+        expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("")
+        expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# the in-flight write\n")
+        expect(worktreeDirtyPaths(checkout)).toEqual(["tracked.md"])
+
+        // The checkout is back in the writer's state, so the same recovery now lands.
+        const again = await projectCheckout({ repoRoot: checkout, recovery: true, inFlight })
+        expect(again, JSON.stringify(again)).toMatchObject({ ok: true })
+        expect(git(checkout, "rev-parse", "HEAD")).toBe(inFlight)
+        expect(worktreeDirtyPaths(checkout)).toEqual([])
+      })
+
+      // hh #42693 (@cto eecd120f): a recovery that staged the writer's own path and then refused on another path's raw
+      // bytes (Git calls it clean through a text filter, its bytes differ) must not leave the writer's path staged.
+      test("a raw-byte refusal after the in-flight path was staged leaves nothing staged", async () => {
+        const { checkout } = remoteFixture()
+        writeFileSync(join(checkout, ".gitattributes"), "*.txt text=auto\n")
+        writeFileSync(join(checkout, "other.txt"), "line\n")
+        git(checkout, "add", ".gitattributes", "other.txt")
+        git(checkout, "commit", "-qm", "a text path")
+        git(checkout, "push", "-q", "origin", "main")
+        const head = git(checkout, "rev-parse", "HEAD")
+        writeFileSync(join(checkout, "tracked.md"), "# the in-flight write\n")
+        writeFileSync(join(checkout, "other.txt"), "line two\n")
+        git(checkout, "add", "tracked.md", "other.txt")
+        git(checkout, "commit", "-qm", "in-flight write")
+        const inFlight = git(checkout, "rev-parse", "HEAD")
+        git(checkout, "push", "-q", "origin", "main")
+        git(checkout, "fetch", "-q", "origin", "main")
+        git(checkout, "update-ref", "refs/heads/main", head)
+        git(checkout, "read-tree", "-u", "--reset", head)
+        writeFileSync(join(checkout, "tracked.md"), "# the in-flight write\n")
+        // Same text as HEAD, CRLF on disk: clean to `git status`, different raw bytes.
+        writeFileSync(join(checkout, "other.txt"), "line\r\n")
+        git(checkout, "status", "--porcelain")
+        expect(worktreeDirtyPaths(checkout)).toEqual(["tracked.md"])
+
+        const result = await projectCheckout({ repoRoot: checkout, recovery: true, inFlight })
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: false, kind: "dirt-unverifiable" })
+        expect(git(checkout, "rev-parse", "HEAD")).toBe(head)
+        expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("")
+        expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# the in-flight write\n")
+      })
+
       test("without the named commit the same bytes still refuse, as before", async () => {
         const { checkout, head } = inFlightCheckout()
         const result = await projectCheckout({ repoRoot: checkout, recovery: true })
@@ -1418,6 +1475,7 @@ describe("gitomic project and checkout synchronization", () => {
         expect(["dirt-unverifiable", "worktree-update-refused"]).toContain(result.kind)
         expect(git(checkout, "rev-parse", "HEAD")).toBe(head)
         expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# a hand edit\n")
+        expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("")
       })
 
       test("bytes of another commit still refuse", async () => {
