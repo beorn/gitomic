@@ -19,7 +19,7 @@ vi.mock("node:child_process", async (importOriginal) => {
   return { ...actual, spawnSync: vi.fn(actual.spawnSync) }
 })
 
-import { projectRemoteFirstFastForward } from "../src/index.js"
+import { projectRemoteFirstFastForward, synchronizeCheckoutToCommit } from "../src/index.js"
 import { UNDO_INDEX_LOCK_RETRY_MS } from "../src/project.js"
 
 const roots: string[] = []
@@ -75,6 +75,7 @@ function stagedLanding(): {
   const landed = git(seed, "rev-parse", "HEAD")
   // The writer already put the landing's bytes in the checkout: dirt that equals the landing, so it is staged first.
   writeFileSync(join(checkout, "tracked.md"), "# landed\n")
+  git(checkout, "fetch", "-q", "origin", "main")
   const lockFile = join(git(checkout, "rev-parse", "--absolute-git-dir"), "index.lock")
   return { checkout, before, landed, lockFile }
 }
@@ -88,7 +89,7 @@ async function lockAtMerge(lockFile: string, releaseOnReset: number | undefined)
   let resets = 0
   let locked = false
   vi.mocked(spawnSync).mockImplementation(((command: string, args: readonly string[], options: object) => {
-    if (command === "git" && args.includes("read-tree") && args.includes("-u") && !locked) {
+    if (command === "git" && args.includes("read-tree") && args.includes("-u") && !args.includes("-n") && !locked) {
       locked = true
       writeFileSync(lockFile, "another git's half-written index\n")
     }
@@ -104,13 +105,14 @@ async function lockAtMerge(lockFile: string, releaseOnReset: number | undefined)
 describe("#42693 B: a rollback that meets index.lock is retried, and one that cannot run is undo-failed", () => {
   test("the merge fails on a foreign index.lock; the rollback is retried until the lock goes and the index is restored", async () => {
     const { checkout, before, landed, lockFile } = stagedLanding()
+    git(checkout, "update-ref", "refs/heads/main", landed, before)
     const seam = await lockAtMerge(lockFile, 3)
     try {
-      const outcome = await projectRemoteFirstFastForward({
+      const outcome = synchronizeCheckoutToCommit({
         repoRoot: checkout,
+        from: before,
         to: landed,
         ref: "refs/heads/main",
-        remote: "origin",
         expectedDirtyPaths: ["tracked.md"],
       })
       expect(outcome, JSON.stringify(outcome)).toMatchObject({
@@ -122,22 +124,23 @@ describe("#42693 B: a rollback that meets index.lock is retried, and one that ca
     } finally {
       rmSync(lockFile, { force: true })
     }
-    expect(git(checkout, "rev-parse", "HEAD")).toBe(before)
-    // The index is HEAD's again: nothing is left staged over the old ref.
-    expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("")
+    expect(git(checkout, "rev-parse", "HEAD")).toBe(landed)
+    // The index is the old tree again: nothing is left staged over it.
+    expect(git(checkout, "diff", "--cached", "--name-only", before)).toBe("")
   })
 
   test("a rollback the lock blocks past the bound is undo-failed, naming the ref and the staged paths", async () => {
     const { checkout, before, landed, lockFile } = stagedLanding()
     const seam = await lockAtMerge(lockFile, undefined)
     const started = Date.now()
-    let outcome: Awaited<ReturnType<typeof projectRemoteFirstFastForward>>
+    git(checkout, "update-ref", "refs/heads/main", landed, before)
+    let outcome: ReturnType<typeof synchronizeCheckoutToCommit>
     try {
-      outcome = await projectRemoteFirstFastForward({
+      outcome = await synchronizeCheckoutToCommit({
         repoRoot: checkout,
+        from: before,
         to: landed,
         ref: "refs/heads/main",
-        remote: "origin",
         expectedDirtyPaths: ["tracked.md"],
       })
     } finally {
@@ -156,8 +159,40 @@ describe("#42693 B: a rollback that meets index.lock is retried, and one that ca
     expect(outcome.error).toContain("index.lock")
     expect(seam.resets()).toBeGreaterThan(1)
     expect(Date.now() - started).toBeGreaterThanOrEqual(UNDO_INDEX_LOCK_RETRY_MS)
-    // The outcome tells the truth: the index really is staged over the old ref.
-    expect(git(checkout, "rev-parse", "HEAD")).toBe(before)
-    expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("tracked.md")
+    // The outcome tells the truth: the index really is the old tree with the landing's path staged over it.
+    expect(git(checkout, "rev-parse", "HEAD")).toBe(landed)
+    expect(git(checkout, "diff", "--cached", "--name-only", before)).toBe("tracked.md")
+  })
+  test("#42693 A: a projection whose real merge meets the lock after its ref moved undoes nothing, and is carried forward", async () => {
+    const { checkout, landed, lockFile } = stagedLanding()
+    const seam = await lockAtMerge(lockFile, undefined)
+    let outcome: Awaited<ReturnType<typeof projectRemoteFirstFastForward>>
+    try {
+      outcome = await projectRemoteFirstFastForward({
+        repoRoot: checkout,
+        to: landed,
+        ref: "refs/heads/main",
+        remote: "origin",
+        expectedDirtyPaths: ["tracked.md"],
+      })
+    } finally {
+      rmSync(lockFile, { force: true })
+    }
+    expect(outcome, JSON.stringify(outcome)).toMatchObject({ ok: false, kind: "index-locked", lockPath: lockFile })
+    if (outcome.ok) throw new Error("unreachable")
+    expect(outcome.error).toContain(`The ref already holds ${landed}`)
+    expect(seam.resets(), "nothing to undo after the move").toBe(0)
+    expect(git(checkout, "rev-parse", "HEAD")).toBe(landed)
+    vi.restoreAllMocks()
+
+    const carried = await projectRemoteFirstFastForward({
+      repoRoot: checkout,
+      to: landed,
+      ref: "refs/heads/main",
+      remote: "origin",
+      expectedDirtyPaths: [], // the failed merge left tracked.md equal to the index: no dirt now
+    })
+    expect(carried.ok, "error" in carried ? carried.error : "").toBe(true)
+    expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("")
   })
 })

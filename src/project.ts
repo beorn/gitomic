@@ -2479,9 +2479,11 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
     }
   }
   request.afterRefAdvance?.()
-  // The ref holds `to` from here on: a refusal leaves the checkout behind it, never staged over the old tip.
+  // The ref holds `to` from here on. Every path staged below was proven to hold the landing's own entry, so a failure
+  // leaves the index at the old tree plus entries of `to` itself: behind the ref, never staged over the old tip, and
+  // the next projection carries it forward (#42690's carry adopts exactly that). So nothing here is undone.
   const behind =
-    `The ref already holds ${to}; the checkout keeps ${localTip}'s tree, and the next projection carries it forward.`
+    `The ref already holds ${to}; the checkout was not brought forward to it, and the next projection carries it forward.`
   const authored = stageAuthoredPaths(
     repoRoot,
     ref,
@@ -2497,12 +2499,7 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
   const base = authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? localTip
   journalIndex(repoRoot, { site: "projectFetchedCommit", command: "read-tree -m -u", ref, from: base, to })
   const merged = git(repoRoot, ["read-tree", "-m", "-u", base, to])
-  if (merged.status !== 0) {
-    // hh #42693 B: the undo retries past a foreign index.lock; one that still cannot run is undo-failed.
-    const unstaged = unstageAuthoredPaths(repoRoot, localTip, stagedPaths, undefined, normalized, to)
-    const failed = classifyReadTreeFailure(merged, expected, readTreeTexts(behind))
-    return unstaged === undefined ? failed : undoFailed(ref, localTip, stagedPaths, unstaged, failed)
-  }
+  if (merged.status !== 0) return classifyReadTreeFailure(merged, expected, readTreeTexts(behind))
   if (normalized !== undefined) {
     try {
       verifyNormalizedMerge(repoRoot, to, normalized)
