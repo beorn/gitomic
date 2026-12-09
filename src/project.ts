@@ -59,6 +59,7 @@ import { dirname, join } from "node:path"
 import { readStateCheckoutDeclaration } from "./candidate.ts"
 import { DEFAULT_REMOTE_TIMEOUT_MS, runGit } from "./shell.ts"
 import { objectOid } from "./git-object.ts"
+import { journalIndexWrite, sayIndexJournalUnavailable, type IndexWrite } from "./index-journal.ts"
 import type { TreeEntry } from "./types.js"
 
 /**
@@ -984,6 +985,11 @@ function carryIndexTo(
       )
     }
   }
+  journalIndex(
+    repoRoot,
+    { site: "carryIndexTo", command: "read-tree -m -u", ref, from: staged.mergeBase ?? ancestor, to: tip },
+    baseEnv,
+  )
   const merged = git(repoRoot, ["read-tree", "-m", "-u", staged.mergeBase ?? ancestor, tip], undefined, baseEnv)
   if (merged.status !== 0) {
     const unstaged = unstageAuthoredPaths(repoRoot, ancestor, matching.paths, baseEnv)
@@ -1516,6 +1522,11 @@ function stageAuthoredPaths(
     }
   }
   if (dropped.length > 0) {
+    journalIndex(
+      topLevel,
+      { site: "stageAuthoredPaths", command: "update-index --force-remove", ref, from, to, paths: dropped },
+      baseEnv,
+    )
     const removal = git(topLevel, ["update-index", "--force-remove", "--", ...dropped], undefined, baseEnv)
     if (removal.status !== 0) {
       return normalized === undefined
@@ -1523,6 +1534,18 @@ function stageAuthoredPaths(
         : refusal(gitDetail(removal), true)
     }
   }
+  journalIndex(
+    topLevel,
+    {
+      site: "stageAuthoredPaths",
+      command: "update-index --add --remove",
+      ref,
+      from,
+      to,
+      paths: [...absent, ...present],
+    },
+    baseEnv,
+  )
   const staged = git(topLevel, ["update-index", "--add", "--remove", "--", ...absent, ...present], undefined, baseEnv)
   if (staged.status !== 0) {
     return normalized === undefined
@@ -1607,6 +1630,7 @@ function unstageAuthoredPaths(
     }
   }
   if (paths.length === 0) return undefined
+  journalIndex(repoRoot, { site: "unstageAuthoredPaths", command: "reset -q", from: tip, to, paths }, baseEnv)
   const reset = git(repoRoot, ["reset", "-q", tip, "--", ...paths.map((path) => `:(top)${path}`)], undefined, baseEnv)
   return reset.status === 0 ? undefined : gitDetail(reset)
 }
@@ -1825,6 +1849,17 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
       }
     }
   }
+  journalIndex(
+    repoRoot,
+    {
+      site: "synchronizeCheckoutToCommit",
+      command: "read-tree -m -u",
+      ref,
+      from: authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? from,
+      to,
+    },
+    baseEnv,
+  )
   const merged = git(
     repoRoot,
     ["read-tree", "-m", "-u", authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? from, to],
@@ -2287,6 +2322,13 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
       }
     }
   }
+  journalIndex(repoRoot, {
+    site: "projectFetchedCommit",
+    command: "read-tree -m -u",
+    ref,
+    from: authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? localTip,
+    to,
+  })
   const probed = git(repoRoot, [
     "read-tree",
     "-m",
@@ -2777,6 +2819,25 @@ function clearCapturedPaths(repoRoot: string, localTip: string, captures: readon
  * the following read-tree's call: it weighs the refreshed index and refuses loudly on its own, so this refresh's
  * own status is not consulted.
  */
+const indexJournalDirs = new Map<string, string | null>()
+
+/** hh #42693: journal a real-index write in `repoRoot` before it runs (index-journal.ts); never blocks the write. */
+function journalIndex(repoRoot: string, write: IndexWrite, baseEnv?: NodeJS.ProcessEnv): void {
+  let dir = indexJournalDirs.get(repoRoot)
+  if (dir === undefined) {
+    const common = git(
+      repoRoot,
+      readonlyArgs(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+      undefined,
+      baseEnv,
+    )
+    dir = common.status === 0 && common.stdout !== "" ? common.stdout : null
+    indexJournalDirs.set(repoRoot, dir)
+    if (dir === null) sayIndexJournalUnavailable(repoRoot, `git common dir unreadable: ${gitDetail(common)}`)
+  }
+  if (dir !== null) journalIndexWrite(dir, write)
+}
+
 /**
  * hh #42693 (@cto eecd120f): a projection that merged the landing into the index and worktree, then could not move
  * the ref, must not leave the landing STAGED over the ref's tree: every later projection reads that index as
@@ -2794,6 +2855,7 @@ function restoreCheckoutToRef(repoRoot: string, ref: string, to: string, authore
   const staged = git(repoRoot, readonlyArgs(["diff-index", "--cached", "--name-only", "-z", tip.stdout, "--"]))
   const paths = staged.status === 0 ? staged.stdout.split("\0").filter((path) => path !== "") : undefined
   if (paths !== undefined && paths.length === 0) return `the index already matches ${ref} (${tip.stdout})`
+  journalIndex(repoRoot, { site: "restoreCheckoutToRef", command: "read-tree -m -u", ref, from: to, to: tip.stdout })
   const back = git(repoRoot, ["read-tree", "-m", "-u", to, tip.stdout])
   if (back.status !== 0) {
     return `the checkout could NOT be put back to ${ref} (${tip.stdout}): ${gitDetail(back)}; the index may hold ${to} staged`
@@ -3171,6 +3233,12 @@ export async function projectCheckoutWithSetAside(
   }
 
   if (!indexAtBase) {
+    journalIndex(repoRoot, {
+      site: "projectCheckoutWithSetAside",
+      command: "read-tree -m -u",
+      from: localTip,
+      to: base,
+    })
     const reverted = git(repoRoot, ["read-tree", "-m", "-u", localTip, base])
     if (reverted.status !== 0) {
       const cleared = combinedCaptures.filter((capture) => capture.kind !== "absent").map((capture) => capture.path)

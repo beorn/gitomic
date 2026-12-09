@@ -2627,6 +2627,18 @@ describe("gitomic project and checkout synchronization", () => {
       expect(outcome.kind).toBe("ref-advance-refused")
       expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(tipBefore)
       expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("")
+      // hh #42693 commit 2: both the merge and its rollback are journaled, naming this process and the call site.
+      const journal = readFileSync(
+        join(checkout, ".git", "gitomic", `index-writes.${new Date().toISOString().slice(0, 10)}.jsonl`),
+        "utf8",
+      )
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { pid: number; site: string; to?: string })
+      expect(journal.filter((line) => line.pid === process.pid).map((line) => line.site)).toEqual(
+        expect.arrayContaining(["projectFetchedCommit", "restoreCheckoutToRef"]),
+      )
+      expect(journal.find((line) => line.site === "projectFetchedCommit")?.to).toBe(landed)
 
       const repeat = await projectRemoteFirstFastForward({
         repoRoot: checkout,
