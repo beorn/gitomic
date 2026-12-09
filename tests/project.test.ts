@@ -2677,9 +2677,10 @@ describe("gitomic project and checkout synchronization", () => {
       expect(outcome.ok).toBe(false)
       expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(tipBefore)
       expect(readFileSync(join(checkout, "arrives.md"), "utf8")).toBe("# my untracked notes\n")
-      expect(readFileSync(join(checkout, ".git", "index")).equals(indexBefore), "the real index is byte-identical").toBe(
-        true,
-      )
+      expect(
+        readFileSync(join(checkout, ".git", "index")).equals(indexBefore),
+        "the real index is byte-identical",
+      ).toBe(true)
       expect(realIndexWrites(checkout).slice(writesBefore), "no real-index write, so nothing to undo").toEqual([])
     })
 

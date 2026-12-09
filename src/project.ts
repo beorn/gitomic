@@ -1123,7 +1123,10 @@ function probeIndexCopy(
   try {
     copyFileSync(located.indexPath, indexPath)
   } catch (error) {
-    return { ok: false, detail: `copying ${located.indexPath}: ${error instanceof Error ? error.message : String(error)}` }
+    return {
+      ok: false,
+      detail: `copying ${located.indexPath}: ${error instanceof Error ? error.message : String(error)}`,
+    }
   }
   return {
     ok: true,
@@ -2482,8 +2485,7 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
   // The ref holds `to` from here on. Every path staged below was proven to hold the landing's own entry, so a failure
   // leaves the index at the old tree plus entries of `to` itself: behind the ref, never staged over the old tip, and
   // the next projection carries it forward (#42690's carry adopts exactly that). So nothing here is undone.
-  const behind =
-    `The ref already holds ${to}; the checkout was not brought forward to it, and the next projection carries it forward.`
+  const behind = `The ref already holds ${to}; the checkout was not brought forward to it, and the next projection carries it forward.`
   const authored = stageAuthoredPaths(
     repoRoot,
     ref,
