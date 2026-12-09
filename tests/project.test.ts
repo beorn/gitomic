@@ -8,6 +8,7 @@
 import { spawnSync } from "node:child_process"
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -2651,6 +2652,74 @@ describe("gitomic project and checkout synchronization", () => {
       expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(landed)
       expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# first remote landing\n")
       expect(worktreeDirtyPaths(checkout)).toEqual(["bystander.md"])
+    })
+  })
+
+  // hh #42693 A (@cto 0fbd92d2): all or nothing. The projection probes the merge on a scratch copy of the index with
+  // `read-tree -m -u -n`, moves the ref by compare-and-swap, and only then writes the real index and worktree. So a
+  // refusal before the ref moves has written nothing to undo: no real-index write is journaled for it at all.
+  describe("#42693 A: a projection writes the real index only after its ref moved", () => {
+    const realIndexWrites = (checkout: string): { site: string; command: string }[] => {
+      const file = join(checkout, ".git", "gitomic", `index-writes.${new Date().toISOString().slice(0, 10)}.jsonl`)
+      if (!existsSync(file)) return []
+      return readFileSync(file, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { pid: number; site: string; command: string })
+        .filter((line) => line.pid === process.pid)
+    }
+
+    test("an untracked file the merge would overwrite fails the probe and changes nothing (@cto test 1)", async () => {
+      const { checkout, landAtOrigin } = remoteFixture()
+      const tipBefore = git(checkout, "rev-parse", "HEAD")
+      const indexBefore = readFileSync(join(checkout, ".git", "index"))
+      writeFileSync(join(checkout, "arrives.md"), "# my untracked notes\n")
+      const landed = landAtOrigin("arrives.md", "# landed\n")
+      const writesBefore = realIndexWrites(checkout).length
+
+      const outcome = await projectRemoteFirstFastForward({
+        repoRoot: checkout,
+        to: landed,
+        remote: "origin",
+        ref: "refs/heads/main",
+        expectedDirtyPaths: [],
+      })
+
+      expect(outcome.ok).toBe(false)
+      expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(tipBefore)
+      expect(readFileSync(join(checkout, "arrives.md"), "utf8")).toBe("# my untracked notes\n")
+      expect(readFileSync(join(checkout, ".git", "index")).equals(indexBefore), "the real index is byte-identical").toBe(
+        true,
+      )
+      expect(realIndexWrites(checkout).slice(writesBefore), "no real-index write, so nothing to undo").toEqual([])
+    })
+
+    test("a ref that moved under the projection fails before the real index is touched (@cto test 2)", async () => {
+      const { checkout, landAtOrigin } = remoteFixture()
+      writeFileSync(join(checkout, "bystander.md"), "# local work\n")
+      const tipBefore = git(checkout, "rev-parse", "HEAD")
+      const landed = landAtOrigin("tracked.md", "# first remote landing\n")
+      const lock = join(checkout, ".git", "refs", "heads", "main.lock")
+      const writesBefore = realIndexWrites(checkout).length
+
+      const outcome = await projectRemoteFirstFastForward({
+        repoRoot: checkout,
+        to: landed,
+        remote: "origin",
+        ref: "refs/heads/main",
+        expectedDirtyPaths: ["bystander.md"],
+        beforeRefAdvance: () => writeFileSync(lock, ""),
+      })
+      rmSync(lock, { force: true })
+
+      expect(outcome.kind).toBe("ref-advance-refused")
+      expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(tipBefore)
+      expect(readFileSync(join(checkout, "tracked.md"), "utf8"), "the worktree never took the landing").toBe(
+        "# original\n",
+      )
+      expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("")
+      expect(realIndexWrites(checkout).slice(writesBefore), "no merge into the real index and no restore").toEqual([])
     })
   })
 
