@@ -439,7 +439,16 @@ export function createShellRuntime(options: ShellBackendOptions = {}): {
       return result
     },
     fetchRefs: async (repo, refs, remote, options) =>
-      fetchRefs(await resolveGitDir(repo), refs, remote, remoteTimeoutMs, baseEnv, options?.absent ?? "throw"),
+      fetchRefs(
+        await resolveGitDir(repo),
+        refs,
+        remote,
+        remoteTimeoutMs,
+        baseEnv,
+        options?.absent ?? "throw",
+        false,
+        options?.listed,
+      ),
     fetchedTip: async (repo, ref, remote) =>
       (await heldTips(await resolveGitDir(repo), [ref], remote, baseEnv)).get(ref),
   }
@@ -3978,9 +3987,14 @@ async function fetchOptionalNamedRefs(
   remote: string,
   timeoutMs: number,
   baseEnv?: NodeJS.ProcessEnv,
+  callerListed?: ReadonlyMap<string, Oid>,
 ): Promise<ReadonlyMap<string, Oid>> {
   for (let observation = 0; true; observation++) {
-    const listed = await listRefs(repo, "refs/", remote, timeoutMs, baseEnv)
+    // hh 42230: the caller's listing is the first observation; a restart always lists afresh.
+    const listed =
+      observation === 0 && callerListed !== undefined
+        ? callerListed
+        : await listRefs(repo, "refs/", remote, timeoutMs, baseEnv)
     const present = named.flatMap((ref) => {
       const oid = listed.get(ref)
       return oid === undefined ? [] : [{ ref, oid }]
@@ -4080,6 +4094,7 @@ async function fetchRefs(
   baseEnv?: NodeJS.ProcessEnv,
   absent: "throw" | "omit" = "throw",
   listedBatchOnStdin = false,
+  callerListed?: ReadonlyMap<string, Oid>,
 ): Promise<ReadonlyMap<string, Oid>> {
   const namespace = fetchedNamespace(remote)
   const local = (ref: string) => fetchedLocal(remote, ref)
@@ -4098,7 +4113,7 @@ async function fetchRefs(
     if (new Set(named).size !== named.length) throw new TypeError("fetchRefs names a ref more than once")
   }
   if (prefix === undefined && absent === "omit" && named.length > NAMED_FETCH_OBSERVATION_THRESHOLD) {
-    return fetchOptionalNamedRefs(repo, named, remote, timeoutMs, baseEnv)
+    return fetchOptionalNamedRefs(repo, named, remote, timeoutMs, baseEnv, callerListed)
   }
   // `prefix*` rather than `prefix/*`, so a ref named exactly `prefix` is included,
   // as listRefs includes it; the result is filtered by the same prefix rule.
