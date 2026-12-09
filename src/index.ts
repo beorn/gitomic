@@ -170,6 +170,14 @@ export {
   type StoreMaintenance,
 } from "./maintain-store.ts"
 export { normalizeRef } from "./options.ts"
+export {
+  INDEX_WRITES_SCHEMA,
+  journalIndexWrite,
+  readIndexJournal,
+  type IndexJournalLine,
+  type IndexJournalRead,
+  type IndexWrite,
+} from "./index-journal.ts"
 export { parseOwnershipManifest } from "./ownership-manifest.ts"
 export {
   checkedOutRef,
