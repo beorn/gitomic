@@ -1905,32 +1905,29 @@ describe("gitomic project and checkout synchronization", () => {
       test("recovery reports an advanced ref honestly when post-transition index verification fails", async () => {
         const { checkout, head, to } = fixture()
         const indexPath = join(git(checkout, "rev-parse", "--absolute-git-dir"), "index")
-        let transitioned = false
+        let moved = false
 
         const result = await projectCheckout({
           repoRoot: checkout,
           recovery: true,
-          beforeRefAdvance: () => {
-            // Observe the real native transition before introducing a concurrent index failure.
-            expect(git(checkout, "rev-parse", "HEAD")).toBe(head)
-            expect(git(checkout, "write-tree")).toBe(git(checkout, "rev-parse", `${to}^{tree}`))
-            expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# successor\n")
-            transitioned = true
+          // hh #42693 A: the real index follows the ref move, so the concurrent index failure lands right after it.
+          afterRefAdvance: () => {
+            expect(git(checkout, "rev-parse", "HEAD")).toBe(to)
+            expect(readFileSync(join(checkout, "tracked.md"), "utf8"), "the probe wrote nothing").not.toBe(
+              "# successor\n",
+            )
+            moved = true
             writeFileSync(indexPath, "concurrent incomplete index\n")
           },
         })
 
-        expect(transitioned).toBe(true)
+        expect(moved).toBe(true)
         expect(git(checkout, "rev-parse", "HEAD")).toBe(to)
-        expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# successor\n")
-        expect(result).toMatchObject({ ok: false, kind: "dirt-unverifiable" })
-        if (result.ok) throw new Error("expected post-transition verification refusal")
-        expect(result.error).toContain("the index could not be compared")
-        expect(result.error).toContain("index file smaller than expected")
+        expect(result.ok).toBe(false)
+        if (result.ok) throw new Error("expected post-move refusal")
         expect(result.error).not.toMatch(/nothing was changed/i)
-        expect(result.error).toContain(`${head} -> ${to}`)
-        expect(result.error).toMatch(/transition.*ran/i)
-        expect(result.error).toMatch(/ref.*advanced/i)
+        expect(result.error).toContain(`The ref already holds ${to}`)
+        expect(result.error).not.toContain(head + " is still")
       })
 
       // @failure A Git-clean raw edit is overwritten between normalization proof and the recovery transition.
@@ -2146,7 +2143,9 @@ describe("gitomic project and checkout synchronization", () => {
             expect(fired).toBe(true)
             expect(result).toMatchObject({ ok: false, kind: "dirt-unverifiable" })
             if (result.ok) throw new Error("expected foreign staging refusal")
-            expect(result.error).toContain("foreign index delta")
+            // hh #42693 A: our stage went into the probe's copy, so the foreign stage on the real index is caught by
+            // the recheck before the ref moves; nothing of ours was ever in the real index to roll back.
+            expect(result.error).toContain("the index changed while the merge was being probed")
             expect(git(checkout, "rev-parse", "HEAD")).toBe(head)
             expect(git(checkout, "rev-parse", `:${foreignPath}`)).toBe(foreignOid)
             expect(git(checkout, "rev-parse", ":bystander.md")).toBe(
@@ -2628,18 +2627,7 @@ describe("gitomic project and checkout synchronization", () => {
       expect(outcome.kind).toBe("ref-advance-refused")
       expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(tipBefore)
       expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("")
-      // hh #42693 commit 2: both the merge and its rollback are journaled, naming this process and the call site.
-      const journal = readFileSync(
-        join(checkout, ".git", "gitomic", `index-writes.${new Date().toISOString().slice(0, 10)}.jsonl`),
-        "utf8",
-      )
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line) as { pid: number; site: string; to?: string })
-      expect(journal.filter((line) => line.pid === process.pid).map((line) => line.site)).toEqual(
-        expect.arrayContaining(["projectFetchedCommit", "restoreCheckoutToRef"]),
-      )
-      expect(journal.find((line) => line.site === "projectFetchedCommit")?.to).toBe(landed)
+      // hh #42693 A: nothing was merged into the real index, so nothing was restored (pinned by the A tests below).
 
       const repeat = await projectRemoteFirstFastForward({
         repoRoot: checkout,
@@ -2720,6 +2708,44 @@ describe("gitomic project and checkout synchronization", () => {
       )
       expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("")
       expect(realIndexWrites(checkout).slice(writesBefore), "no merge into the real index and no restore").toEqual([])
+    })
+
+    test("a real-index merge that fails after the ref moved leaves the checkout behind, and the next projection carries it (@cto test 3)", async () => {
+      const { checkout, landAtOrigin } = remoteFixture()
+      writeFileSync(join(checkout, "bystander.md"), "# local work\n")
+      const tipBefore = git(checkout, "rev-parse", "HEAD")
+      const landed = landAtOrigin("tracked.md", "# first remote landing\n")
+      const indexLock = join(checkout, ".git", "index.lock")
+
+      const outcome = await projectRemoteFirstFastForward({
+        repoRoot: checkout,
+        to: landed,
+        remote: "origin",
+        ref: "refs/heads/main",
+        expectedDirtyPaths: ["bystander.md"],
+        afterRefAdvance: () => writeFileSync(indexLock, ""),
+      })
+      rmSync(indexLock, { force: true })
+
+      expect(outcome.ok).toBe(false)
+      expect("error" in outcome ? outcome.error : "").toContain(`The ref already holds ${landed}`)
+      expect(git(checkout, "rev-parse", "refs/heads/main"), "the ref moved").toBe(landed)
+      // Behind, never half: the index still holds the old tip's tree exactly, with nothing staged over it.
+      expect(git(checkout, "diff", "--cached", "--name-only", tipBefore)).toBe("")
+      expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# original\n")
+
+      const carried = await projectRemoteFirstFastForward({
+        repoRoot: checkout,
+        to: landed,
+        remote: "origin",
+        ref: "refs/heads/main",
+        expectedDirtyPaths: ["bystander.md"],
+      })
+      expect(carried.ok, "error" in carried ? carried.error : "").toBe(true)
+      expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(landed)
+      expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("")
+      expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# first remote landing\n")
+      expect(worktreeDirtyPaths(checkout)).toEqual(["bystander.md"])
     })
   })
 

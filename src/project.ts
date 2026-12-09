@@ -1097,6 +1097,44 @@ function actualIndexPath(
   return { ok: true, indexPath: located.stdout }
 }
 
+const PROBE_INDEX_MARK = "index.gitomic-probe-"
+
+/**
+ * hh #42693 A: a byte copy of the checkout's index for the merge probe, beside the index (a split index finds its
+ * shared file there). A normalization proof is retargeted to the copy: same bytes, so the same hash. `release`
+ * removes it; a copy left by a killed process holds no lock and changes nothing.
+ */
+function probeIndexCopy(
+  repoRoot: string,
+  normalized: NormalizedIndexProof | undefined,
+):
+  | {
+      ok: true
+      indexPath: string
+      realIndexPath: string
+      realIndexHash: string
+      normalized: NormalizedIndexProof | undefined
+      release: () => void
+    }
+  | { ok: false; detail: string } {
+  const located = actualIndexPath(repoRoot)
+  if (!located.ok) return located
+  const indexPath = join(dirname(located.indexPath), `${PROBE_INDEX_MARK}${process.pid}-${randomUUID()}`)
+  try {
+    copyFileSync(located.indexPath, indexPath)
+  } catch (error) {
+    return { ok: false, detail: `copying ${located.indexPath}: ${error instanceof Error ? error.message : String(error)}` }
+  }
+  return {
+    ok: true,
+    indexPath,
+    realIndexPath: located.indexPath,
+    realIndexHash: indexHash(indexPath),
+    normalized: normalized === undefined ? undefined : { ...normalized, indexPath },
+    release: () => rmSync(indexPath, { force: true }),
+  }
+}
+
 /**
  * The tree id the index holds, written from a copy of it so that `.git/index.lock` is never taken. The copy sits
  * beside the index, in the directory `git rev-parse --git-path index` names, because a split index finds its shared
@@ -2023,6 +2061,12 @@ export interface RemoteFirstProjectionRequest {
    * Production callers never set it.
    */
   readonly beforeRefAdvance?: (() => void) | undefined
+  /**
+   * Test seam (hh #42693 A, @cto 0fbd92d2 test 3): invoked right after the ref CAS succeeded and before the real
+   * index and worktree follow, so a test can fail that step with the ref already moved. Production callers never
+   * set it.
+   */
+  readonly afterRefAdvance?: (() => void) | undefined
 }
 
 export type RemoteFirstProjectionOutcome =
@@ -2306,6 +2350,138 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
           capturesEqual(baselinePath(repoRoot, inFlight, path), readCapturedPath(repoRoot, path)),
         )
   const stagedPaths = request.recovery === true ? ownWrites : [...new Set([...authoredPaths, ...matching.paths])]
+  // hh #42693 A (@cto 0fbd92d2): all or nothing. Every check the merge makes runs first against a scratch COPY of the
+  // index: the authored paths are staged into the copy, and `read-tree -m -u -n` refuses exactly as the real merge
+  // would (an untracked file it would overwrite included) while writing nothing. Then the ref moves by compare-and-
+  // swap, and only then do the real index and worktree follow. A refusal before the ref moves has changed nothing, so
+  // it has nothing to undo. A failure after it leaves the checkout BEHIND its ref (the old tree, nothing staged over
+  // it), which the next projection carries forward (carryIndexTo).
+  const recoveryFacts = (base: string): string =>
+    request.recovery === true ? recoveryRefusalFacts(repoRoot, localTip, base, to) : ""
+  const expected = [...expectedDirtyPaths].sort()
+  const readTreeTexts = (after: string) => ({
+    refused: (detail: string) =>
+      `${ref} in the checkout ${repoRoot}: commit ${to} is contained in ${sourceRef} at ${remote}, but the checkout could not ` +
+      `be brought forward without overwriting an uncommitted local edit to a path the landing wrote ` +
+      `(${detail}). ${after} Dirty at projection time: [${expected.join(", ")}].`,
+    locked: ({ lockPath, lockAge, detail }: { lockPath: string; lockAge: string; detail: string }) =>
+      `${ref} in the checkout ${repoRoot}: commit ${to} is contained in ${sourceRef} at ${remote}, but the checkout could not ` +
+      `be brought forward: another git process holds ${lockPath} (${lockAge}; ${detail}). No dirt was weighed. ${after} ` +
+      "Project again once the lock is released.",
+  })
+  const unchanged = `The ref still holds ${localTip}, and neither the index nor the working tree was changed.`
+  const probe = probeIndexCopy(repoRoot, carried.normalized)
+  if (!probe.ok) {
+    return {
+      ok: false,
+      kind: "dirt-unverifiable",
+      error: `${ref} in ${repoRoot}: the index could not be copied for the merge probe (${probe.detail}). ${unchanged}`,
+    }
+  }
+  const probeRefusal = ((): RemoteFirstProjectionOutcome | undefined => {
+    const env = { GIT_INDEX_FILE: probe.indexPath }
+    const staged = stageAuthoredPaths(
+      repoRoot,
+      ref,
+      localTip,
+      to,
+      stagedPaths,
+      remainingDirtyPaths,
+      env,
+      probe.normalized,
+    )
+    if (!staged.ok) return staged.outcome
+    const normalized = staged.normalized ?? probe.normalized
+    const base = staged.mergeBase ?? carried.indexBase ?? normalized?.tree ?? localTip
+    if (matching.blockers.length > 0) {
+      return {
+        ok: false,
+        kind: "worktree-update-refused",
+        expectedDirtyPaths: [...remainingDirtyPaths].sort(),
+        gitDetail: `preflight overlap [${matching.blockers.join(", ")}]`,
+        error:
+          `${ref} in ${repoRoot}: commit ${to} would overwrite locally edited or removed paths ` +
+          `[${matching.blockers.join(", ")}]. ${unchanged}` +
+          recoveryFacts(base),
+      }
+    }
+    try {
+      if (normalized !== undefined) reverifyNormalizedIndex(repoRoot, normalized)
+      if (request.recovery === true) {
+        verifyRecoveryContent(repoRoot, localTip, base, to, env, undefined, new Set(ownWrites))
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        kind: "dirt-unverifiable",
+        error: `${ref} in ${repoRoot}: ${String(error)}. ${unchanged}` + recoveryFacts(base),
+      }
+    }
+    const dry = git(repoRoot, ["read-tree", "-m", "-u", "-n", base, to], undefined, env)
+    if (dry.status !== 0) return classifyReadTreeFailure(dry, expected, readTreeTexts(unchanged))
+    if (normalized !== undefined) {
+      // The proof reads the merged index, so the copy takes the merge itself (index only, never the worktree).
+      const merged = git(repoRoot, ["read-tree", "-m", base, to], undefined, env)
+      try {
+        if (merged.status !== 0) throw new Error(`the probe merge into the index copy failed: ${gitDetail(merged)}`)
+        verifyNormalizedMerge(repoRoot, to, normalized, env)
+      } catch (error) {
+        return { ok: false, kind: "dirt-unverifiable", error: `${ref} in ${repoRoot}: ${String(error)}. ${unchanged}` }
+      }
+    }
+    return undefined
+  })()
+  probe.release()
+  if (probeRefusal !== undefined) return probeRefusal
+  // The probe judged a copy: the real index must still be that copy's bytes, and no other git may hold its lock.
+  // Either would fail the real merge after the ref moved; refused here, nothing has changed.
+  const realLock = `${probe.realIndexPath}.lock`
+  const realLockAgeMs = lockAgeOf(realLock)
+  if (realLockAgeMs !== null) {
+    const lockAge = `${Math.round(realLockAgeMs)} ms old`
+    return {
+      ok: false,
+      kind: "index-locked",
+      gitDetail: "the index lock was held when the ref was about to move",
+      lockPath: realLock,
+      lockAgeMs: realLockAgeMs,
+      error: readTreeTexts(unchanged).locked({
+        lockPath: realLock,
+        lockAge,
+        detail: "found before the ref moved",
+      }),
+    }
+  }
+  let realNow: string
+  try {
+    realNow = indexHash(probe.realIndexPath)
+  } catch (error) {
+    realNow = `unreadable: ${error instanceof Error ? error.message : String(error)}`
+  }
+  if (realNow !== probe.realIndexHash) {
+    return {
+      ok: false,
+      kind: "dirt-unverifiable",
+      error: `${ref} in ${repoRoot}: the index changed while the merge was being probed (${realNow}). ${unchanged}`,
+    }
+  }
+
+  request.beforeRefAdvance?.()
+  const advanced = git(repoRoot, ["update-ref", ref, to, localTip])
+  if (advanced.status !== 0) {
+    return {
+      ok: false,
+      kind: "ref-advance-refused",
+      error:
+        `${ref} in the checkout ${repoRoot} could not be advanced from ${localTip} to ${to} (${gitDetail(advanced)}). ` +
+        "The merge was only probed, so neither the index nor the working tree was changed; projecting again from the " +
+        "current state is safe.",
+    }
+  }
+  request.afterRefAdvance?.()
+  // The ref holds `to` from here on: a refusal leaves the checkout behind it, never staged over the old tip.
+  const behind =
+    `The ref already holds ${to}; the checkout keeps ${localTip}'s tree, and the next projection carries it forward.`
   const authored = stageAuthoredPaths(
     repoRoot,
     ref,
@@ -2316,132 +2492,27 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
     undefined,
     carried.normalized,
   )
-  if (!authored.ok) return authored.outcome
+  if (!authored.ok) return { ...authored.outcome, error: `${authored.outcome.error} ${behind}` }
   const normalized = authored.normalized ?? carried.normalized
-  if (matching.blockers.length > 0) {
-    const unstage = unstageAuthoredPaths(repoRoot, localTip, stagedPaths, undefined, normalized, to)
-    const refused: RemoteFirstProjectionOutcome = {
-      ok: false,
-      kind: "worktree-update-refused",
-      expectedDirtyPaths: [...remainingDirtyPaths].sort(),
-      gitDetail: `preflight overlap [${matching.blockers.join(", ")}]`,
-      error:
-        `${ref} in ${repoRoot}: commit ${to} would overwrite locally edited or removed paths ` +
-        `[${matching.blockers.join(", ")}]. The branch still holds ${localTip} and ` +
-        "the working tree was not changed." +
-        (unstage === undefined ? "" : ` Could not unstage matching paths: ${unstage}.`) +
-        (request.recovery === true
-          ? recoveryRefusalFacts(
-              repoRoot,
-              localTip,
-              authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? localTip,
-              to,
-            )
-          : ""),
-    }
-    return unstage === undefined ? refused : undoFailed(ref, localTip, stagedPaths, unstage, refused)
-  }
-  if (normalized !== undefined) {
-    try {
-      reverifyNormalizedIndex(repoRoot, normalized)
-    } catch (error) {
-      const rollback = unstageAuthoredPaths(repoRoot, normalized.tree, stagedPaths, undefined, normalized, to)
-      const refused = {
-        ok: false as const,
-        kind: "dirt-unverifiable" as const,
-        error: `${ref} in ${repoRoot}: ${String(error)}. Ref was not advanced.`,
-      }
-      return rollback === undefined ? refused : undoFailed(ref, localTip, stagedPaths, rollback, refused)
-    }
-  }
-  if (request.recovery === true) {
-    try {
-      verifyRecoveryContent(
-        repoRoot,
-        localTip,
-        authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? localTip,
-        to,
-        undefined,
-        undefined,
-        new Set(ownWrites),
-      )
-    } catch (error) {
-      // hh #42693: the authored paths were staged above; a refusal here puts them back (the sibling exits do too).
-      const rollback = unstageAuthoredPaths(repoRoot, localTip, stagedPaths, undefined, normalized, to)
-      const refused = {
-        ok: false as const,
-        kind: "dirt-unverifiable" as const,
-        error:
-          `${ref} in ${repoRoot}: ${String(error)}` +
-          recoveryRefusalFacts(
-            repoRoot,
-            localTip,
-            authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? localTip,
-            to,
-          ),
-      }
-      return rollback === undefined ? refused : undoFailed(ref, localTip, stagedPaths, rollback, refused)
-    }
-  }
-  journalIndex(repoRoot, {
-    site: "projectFetchedCommit",
-    command: "read-tree -m -u",
-    ref,
-    from: authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? localTip,
-    to,
-  })
-  const probed = git(repoRoot, [
-    "read-tree",
-    "-m",
-    "-u",
-    authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? localTip,
-    to,
-  ])
-  if (probed.status !== 0) {
-    // hh #42693 B: the undo retries past a foreign index.lock (the merge's own failure is often that same lock); one
-    // that still cannot run is undo-failed, never the merge's index-locked wait.
+  const base = authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? localTip
+  journalIndex(repoRoot, { site: "projectFetchedCommit", command: "read-tree -m -u", ref, from: base, to })
+  const merged = git(repoRoot, ["read-tree", "-m", "-u", base, to])
+  if (merged.status !== 0) {
+    // hh #42693 B: the undo retries past a foreign index.lock; one that still cannot run is undo-failed.
     const unstaged = unstageAuthoredPaths(repoRoot, localTip, stagedPaths, undefined, normalized, to)
-    const expected = [...expectedDirtyPaths].sort()
-    const failed = classifyReadTreeFailure(probed, expected, {
-      refused: (detail) =>
-        `${ref} in the checkout ${repoRoot}: commit ${to} is contained in ${sourceRef} at ${remote}, but the checkout could not ` +
-        `be brought forward without overwriting an uncommitted local edit to a path the landing wrote ` +
-        `(${detail}). The ref still holds ${localTip} and nothing was changed. Dirty at projection ` +
-        `time: [${expected.join(", ")}].`,
-      locked: ({ lockPath, lockAge, detail }) =>
-        `${ref} in the checkout ${repoRoot}: commit ${to} is contained in ${sourceRef} at ${remote}, but the checkout could not ` +
-        `be brought forward: another git process holds ${lockPath} (${lockAge}; ${detail}). No dirt was weighed; ` +
-        `the ref still holds ${localTip} and nothing was changed; project again once the lock is released.`,
-    })
+    const failed = classifyReadTreeFailure(merged, expected, readTreeTexts(behind))
     return unstaged === undefined ? failed : undoFailed(ref, localTip, stagedPaths, unstaged, failed)
   }
-
   if (normalized !== undefined) {
     try {
       verifyNormalizedMerge(repoRoot, to, normalized)
     } catch (error) {
-      const rollback = unstageAuthoredPaths(repoRoot, normalized.tree, stagedPaths, undefined, normalized, to)
-      const refused = {
-        ok: false as const,
-        kind: "dirt-unverifiable" as const,
-        error: `${ref} in ${repoRoot}: ${String(error)}. Ref was not advanced.`,
+      return {
+        ok: false,
+        kind: "dirt-unverifiable",
+        error: `${ref} in ${repoRoot}: ${String(error)}. The ref and the index both hold ${to}.`,
       }
-      return rollback === undefined ? refused : undoFailed(ref, localTip, stagedPaths, rollback, refused)
     }
-  }
-  request.beforeRefAdvance?.()
-  const advanced = git(repoRoot, ["update-ref", ref, to, localTip])
-  if (advanced.status !== 0) {
-    const restored = restoreCheckoutToRef(repoRoot, ref, to, stagedPaths)
-    const refused = {
-      ok: false as const,
-      kind: "ref-advance-refused" as const,
-      error:
-        `${ref} in the checkout ${repoRoot} could not be advanced from ${localTip} to ${to} after the checkout ` +
-        `merge (${gitDetail(advanced)}); ${restored.text}. Nothing was overwritten, and projecting again from the ` +
-        `current state is safe.`,
-    }
-    return restored.undone ? refused : undoFailed(ref, restored.over, stagedPaths, restored.text, refused)
   }
   const verified = synchronizeCheckoutToCommit({
     repoRoot,
@@ -2509,6 +2580,8 @@ export interface ProjectCheckoutRequest {
   readonly remoteTimeoutMs?: number | undefined
   /** Test seam invoked before ref advance. */
   readonly beforeRefAdvance?: (() => void) | undefined
+  /** Test seam invoked after the ref advanced, before the real index follows (hh #42693 A). */
+  readonly afterRefAdvance?: (() => void) | undefined
 }
 
 export type ProjectCheckoutOutcome = RemoteFirstProjectionOutcome & {
@@ -2607,6 +2680,7 @@ export async function projectCheckout(request: ProjectCheckoutRequest): Promise<
       ...(request.inFlight !== undefined ? { inFlight: request.inFlight } : {}),
       ...(request.remoteTimeoutMs !== undefined ? { remoteTimeoutMs: request.remoteTimeoutMs } : {}),
       ...(request.beforeRefAdvance !== undefined ? { beforeRefAdvance: request.beforeRefAdvance } : {}),
+      ...(request.afterRefAdvance !== undefined ? { afterRefAdvance: request.afterRefAdvance } : {}),
     },
     fetched.oid,
   )
@@ -2883,6 +2957,8 @@ const indexJournalDirs = new Map<string, string | null>()
 
 /** hh #42693: journal a real-index write in `repoRoot` before it runs (index-journal.ts); never blocks the write. */
 function journalIndex(repoRoot: string, write: IndexWrite, baseEnv?: NodeJS.ProcessEnv): void {
+  // hh #42693 A: a probe stages into a scratch copy (GIT_INDEX_FILE), which is not the checkout's index.
+  if (baseEnv?.GIT_INDEX_FILE?.includes(PROBE_INDEX_MARK) === true) return
   let dir = indexJournalDirs.get(repoRoot)
   if (dir === undefined) {
     const common = git(
@@ -2896,63 +2972,6 @@ function journalIndex(repoRoot: string, write: IndexWrite, baseEnv?: NodeJS.Proc
     if (dir === null) sayIndexJournalUnavailable(repoRoot, `git common dir unreadable: ${gitDetail(common)}`)
   }
   if (dir !== null) journalIndexWrite(dir, write)
-}
-
-/**
- * hh #42693 (@cto eecd120f): a projection that merged the landing into the index and worktree, then could not move
- * the ref, must not leave the landing STAGED over the ref's tree: every later projection reads that index as
- * unverifiable dirt and refuses (live 2026-12-09 05:40Z, /hh). Resetting the index alone is not enough: the landed
- * bytes left on disk then read as an uncommitted edit and the next projection still refuses (measured in the test).
- * So Git's own two-way merge takes the index and worktree together from `to` back to the ref's CURRENT tip (it
- * refuses rather than overwrite a local edit), and the authored paths, whose bytes the writer had on disk before this
- * projection, get those bytes back unstaged: the checkout is as it was before, or at the ref's newer tip.
- */
-function restoreCheckoutToRef(
-  repoRoot: string,
-  ref: string,
-  to: string,
-  authoredPaths: readonly string[],
-):
-  | { readonly undone: true; readonly text: string }
-  | { readonly undone: false; readonly over: string; readonly text: string } {
-  const tip = git(repoRoot, readonlyArgs(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]))
-  if (tip.status !== 0 || tip.stdout === "") {
-    return {
-      undone: false,
-      over: to,
-      text: `the checkout could NOT be put back: ${ref} does not resolve (${gitDetail(tip)}); the index may hold ${to} staged`,
-    }
-  }
-  const staged = git(repoRoot, readonlyArgs(["diff-index", "--cached", "--name-only", "-z", tip.stdout, "--"]))
-  const paths = staged.status === 0 ? staged.stdout.split("\0").filter((path) => path !== "") : undefined
-  if (paths !== undefined && paths.length === 0) {
-    return { undone: true, text: `the index already matches ${ref} (${tip.stdout})` }
-  }
-  journalIndex(repoRoot, { site: "restoreCheckoutToRef", command: "read-tree -m -u", ref, from: to, to: tip.stdout })
-  // hh #42693 B: retried past another git's index.lock, like every undo.
-  const back = gitRetryingIndexLock(repoRoot, ["read-tree", "-m", "-u", to, tip.stdout])
-  if (back.status !== 0) {
-    return {
-      undone: false,
-      over: tip.stdout,
-      text: `the checkout could NOT be put back to ${ref} (${tip.stdout}): ${gitDetail(back)}; the index may hold ${to} staged`,
-    }
-  }
-  const unrestored: string[] = []
-  unrestored.push(...checkOutPathsUnstaged(repoRoot, to, authoredPaths))
-  const shown =
-    paths === undefined
-      ? "its staged paths could not be listed"
-      : `unstaging ${paths.length} path(s): ${paths.slice(0, 5).join(", ")}${paths.length > 5 ? ` and ${paths.length - 5} more` : ""}`
-  return {
-    undone: true,
-    text:
-      `the checkout was put back to ${ref} (${tip.stdout}), ${shown}` +
-      (authoredPaths.length === 0
-        ? ""
-        : `; the writer's bytes for ${authoredPaths.length} authored path(s) stay on disk, unstaged`) +
-      (unrestored.length === 0 ? "" : `; could NOT restore ${unrestored.join("; ")}`),
-  }
 }
 
 /**
