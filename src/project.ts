@@ -2799,15 +2799,7 @@ function restoreCheckoutToRef(repoRoot: string, ref: string, to: string, authore
     return `the checkout could NOT be put back to ${ref} (${tip.stdout}): ${gitDetail(back)}; the index may hold ${to} staged`
   }
   const unrestored: string[] = []
-  for (const path of authoredPaths) {
-    const present = git(repoRoot, readonlyArgs(["cat-file", "-e", `${to}:${path}`])).status === 0
-    try {
-      if (present) writeFileSync(join(repoRoot, path), readGitBlob(repoRoot, `${to}:${path}`))
-      else rmSync(join(repoRoot, path), { force: true })
-    } catch (error) {
-      unrestored.push(`${path} (${error instanceof Error ? error.message : String(error)})`)
-    }
-  }
+  unrestored.push(...checkOutPathsUnstaged(repoRoot, to, authoredPaths))
   const shown =
     paths === undefined
       ? "its staged paths could not be listed"
@@ -2819,6 +2811,56 @@ function restoreCheckoutToRef(repoRoot: string, ref: string, to: string, authore
       : `; the writer's bytes for ${authoredPaths.length} authored path(s) stay on disk, unstaged`) +
     (unrestored.length === 0 ? "" : `; could NOT restore ${unrestored.join("; ")}`)
   )
+}
+
+/**
+ * hh #42693 (@cto 444b9bad): write `paths` as `commit` holds them into the worktree, exactly as a Git checkout would
+ * (the tree entry's mode, the path's conversion attributes), WITHOUT staging them: a scratch index holds only these
+ * entries and `checkout-index` writes from it. A path `commit` does not hold is removed. Returns the paths it could not
+ * write, each with its cause; empty when all were written.
+ */
+function checkOutPathsUnstaged(repoRoot: string, commit: string, paths: readonly string[]): string[] {
+  if (paths.length === 0) return []
+  const listed = git(
+    repoRoot,
+    readonlyArgs(["ls-tree", "-z", commit, "--", ...paths.map((path) => `:(literal)${path}`)]),
+  )
+  if (listed.status !== 0) return paths.map((path) => `${path} (cannot read ${commit}'s tree: ${gitDetail(listed)})`)
+  const entries = new Map<string, string>()
+  for (const record of listed.stdout.split("\0")) {
+    const tab = record.indexOf("\t")
+    if (tab > 0) entries.set(record.slice(tab + 1), record.slice(0, tab))
+  }
+  const failed: string[] = []
+  for (const path of paths.filter((candidate) => !entries.has(candidate))) {
+    try {
+      rmSync(join(repoRoot, path), { force: true })
+    } catch (error) {
+      failed.push(`${path} (${error instanceof Error ? error.message : String(error)})`)
+    }
+  }
+  const present = paths.filter((candidate) => entries.has(candidate))
+  if (present.length === 0) return failed
+  const gitDir = git(repoRoot, readonlyArgs(["rev-parse", "--absolute-git-dir"]))
+  if (gitDir.status !== 0) return [...failed, ...present.map((path) => `${path} (no git dir: ${gitDetail(gitDir)})`)]
+  const scratch = mkdtempSync(join(gitDir.stdout, "gitomic-restore-index-"))
+  const index = join(scratch, "index")
+  try {
+    const info = present.map((path) => {
+      const [mode, , oid] = (entries.get(path) ?? "").split(" ")
+      return `${mode} ${oid}\t${path}\n`
+    })
+    const staged = gitWithInput(repoRoot, ["update-index", "--index-info"], Buffer.from(info.join("")), {
+      GIT_INDEX_FILE: index,
+    })
+    const written =
+      staged.status === 0 ? gitWithIndex(repoRoot, index, ["checkout-index", "-f", "--", ...present]) : staged
+    if (written.status !== 0) failed.push(...present.map((path) => `${path} (${gitDetail(written)})`))
+  } finally {
+    // raw-delete-allow: remove only this call's mkdtemp scratch index; standalone Gitomic has no runtime removely dependency
+    rmSync(scratch, { recursive: true, force: true })
+  }
+  return failed
 }
 
 function refreshClearedPaths(repoRoot: string, captures: readonly CapturedPath[]): void {
