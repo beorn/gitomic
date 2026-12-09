@@ -486,8 +486,17 @@ export type GitomicBackend = {
   fetchedTip(repo: string, ref: string, remote: string): Promise<Oid | undefined>
 }
 
-/** How `fetchRefs` treats a named ref the remote does not have. */
-export type FetchRefsOptions = { readonly absent?: "throw" | "omit" }
+/** How `fetchRefs` treats a named ref the remote does not have, and what the caller already listed. */
+export type FetchRefsOptions = {
+  readonly absent?: "throw" | "omit"
+  /**
+   * The caller's own listing of `refs/` on this remote, taken moments before (hh 42230). A large optional named
+   * selection uses it as its first observation instead of listing again. Everything after is unchanged: a skipped
+   * held ref is still confirmed by a fresh listing after the fetches, and a moved ref restarts the observation with
+   * a listing of its own, so a stale caller listing costs a restart, never a wrong tip.
+   */
+  readonly listed?: ReadonlyMap<string, Oid>
+}
 /**
  * One ref of a MULTI publish: move `ref` from `expect` (all-zero: absent) to
  * `oid`, or, with a null `oid`, delete it at `expect`.

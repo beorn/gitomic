@@ -627,6 +627,50 @@ describe("remote: one atomic push, one fetch", () => {
     }
   })
 
+  // @failure hh 42230: yrd's round open lists the remote, then a batched named fetch of the change chains listed it
+  //          again before fetching and once more to confirm its skips: three listings where the caller already held
+  //          the first, about 1.8 s each on hh-dev.
+  // @level l2 (real origin and local repositories, real git)
+  // @consumer yrd's round open, through readMultiPrefixInventory with the round's own listing
+  test("a batched named fetch takes the caller's listing as its first observation, and a stale one restarts", async () => {
+    const pair = await remotePair()
+    try {
+      const backend = createShellBackend()
+      const fetchRefs = backend.fetchRefs as NonNullable<GitomicBackend["fetchRefs"]>
+      const writer = createShellBackend()
+      const first = await workCommit(pair.origin.repo, writer, "first")
+      const second = await workCommit(pair.origin.repo, writer, "second")
+      const names = Array.from({ length: 300 }, (_, n) => `refs/yrd/q/changes/l${String(n).padStart(3, "0")}`)
+      await gitWithInput(
+        pair.origin.repo,
+        names.map((ref) => `update ${ref} ${first}\n`).join(""),
+        "update-ref",
+        "--stdin",
+      )
+      const listing = async () => new Map(await listRefs("refs/", { repo: pair.origin.repo, backend: writer }))
+      const lsRemotes = (spy: { mock: { calls: unknown[][] } }) =>
+        spy.mock.calls.filter(([, args]) => Array.isArray(args) && (args as string[]).includes("ls-remote")).length
+      // Cold: nothing is held, so nothing is skipped and nothing needs confirming. The caller's listing is the only one.
+      const cold = vi.spyOn(childProcess, "spawn")
+      const listed = await listing()
+      expect(await fetchRefs(pair.local.repo, names, "origin", { absent: "omit", listed })).toEqual(
+        new Map(names.map((ref) => [ref, first])),
+      )
+      expect(lsRemotes(cold)).toBe(0)
+      cold.mockRestore()
+      // A ref moved after the caller listed: the fetch reports it, and the observation restarts on a listing of its own.
+      const stale = await listing()
+      await gitWithInput(pair.origin.repo, `update ${names[7]} ${second}\n`, "update-ref", "--stdin")
+      const restarted = vi.spyOn(childProcess, "spawn")
+      const tips = await fetchRefs(pair.local.repo, names, "origin", { absent: "omit", listed: stale })
+      expect(tips.get(names[7] ?? "")).toBe(second)
+      expect(lsRemotes(restarted)).toBeGreaterThan(0)
+      restarted.mockRestore()
+    } finally {
+      await pair.cleanup()
+    }
+  })
+
   // @failure A batched named fetch that skips a ref already held at its listed tip never asks the remote about
   //          that ref again, so a ref that moves right after the listing is returned at its old tip: before the
   //          skip, the fetch reported the move and the observation restarted. yrd's queue-core-up fetch-ref-race
