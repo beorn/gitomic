@@ -1783,6 +1783,29 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
     }
   }
 
+  // hh #42693 A: the ref moves before the index is written, so a ref already at `to` can sit over a writer killed
+  // mid-write. Its index.lock is the one durable trace: while it is held, neither the index nor the worktree is
+  // provably `to`, so nothing here may claim current, and the carry would only meet the same lock.
+  if (from === to) {
+    const index = actualIndexPath(repoRoot, baseEnv)
+    const lockPath = index.ok ? `${index.indexPath}.lock` : undefined
+    const lockAgeMs = lockPath === undefined ? null : lockAgeOf(lockPath)
+    if (lockPath !== undefined && lockAgeMs !== null) {
+      return {
+        ok: false,
+        kind: "index-locked",
+        gitDetail: "the index lock was held with the ref already at the landing",
+        lockPath,
+        lockAgeMs,
+        error:
+          `${ref} in ${repoRoot} is at ${to}, but ${lockPath} is held (${Math.round(lockAgeMs)} ms old): a git ` +
+          "writer is mid-write or died mid-write, so the checkout is not provably current. Nothing was changed; " +
+          "an old lock is a dead writer's, and `km daemon recover-checkout` reads what it left." +
+          (request.recovery === true ? recoveryRefusalFacts(repoRoot, from, from, to, baseEnv) : ""),
+      }
+    }
+  }
+
   // The index must hold `from` (or already `to`) before the two-way merge can be trusted: carry a stale one forward.
   const carried = carryIndexTo(repoRoot, from, ref, request.expectedDirtyPaths, to, baseEnv, request.recovery)
   if (!carried.ok) return carried.outcome
