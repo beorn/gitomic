@@ -5,6 +5,7 @@
  * @ruling @cto 0fbd92d2 (B): the rollback is retried while index.lock is held, bounded; a rollback that still cannot run
  *         is its own outcome, undo-failed, never index-locked.
  * @level l1 - temporary repositories; the foreign lock holder is injected at the git spawn
+ * @consumer src/project.ts synchronizeCheckoutToCommit and the carry, read by km landing-projection.ts
  * @testonly none
  */
 import { spawnSync } from "node:child_process"
