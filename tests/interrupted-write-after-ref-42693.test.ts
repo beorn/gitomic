@@ -68,6 +68,7 @@ describe("hh #42693 A: a held index lock is never read as a current checkout", (
     expect(outcome.kind).toBe(recovery ? "dirt-unverifiable" : "index-locked")
     expect(outcome.ok === false ? outcome.error : "").toContain("index.lock")
     if (recovery) {
+      expect(outcome.ok === false ? outcome.error : "").toContain("Dirty paths observed: [zz-second.md]")
       expect(outcome.ok === false ? outcome.error : "").toContain("Recovery refusal facts")
     }
   })

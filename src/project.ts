@@ -1797,10 +1797,16 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
       // Recovery is the explicit pass over a dead writer's leftovers: waiting cannot clear its lock, so it refuses with
       // the facts it read. An ordinary projection waits on the lock like any other (a live hook lets go).
       if (request.recovery === true) {
+        // The ref already names the landing, so the raw comparison has no transition to weigh: the dirt read
+        // without the lock is what names the paths the dead writer left unwritten.
+        const dirt = readDirt(repoRoot, baseEnv)
+        const observed = dirt.ok ? `[${dirt.paths.join(", ")}]` : `unreadable (${dirt.detail})`
         return {
           ok: false,
           kind: "dirt-unverifiable",
-          error: `${held}; recovery did not run over it.${recoveryRefusalFacts(repoRoot, from, from, to, baseEnv)}`,
+          error:
+            `${held}; recovery did not run over it. Dirty paths observed: ${observed}.` +
+            recoveryRefusalFacts(repoRoot, from, from, to, baseEnv),
         }
       }
       return {
