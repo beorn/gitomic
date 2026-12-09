@@ -1679,6 +1679,71 @@ describe("gitomic project and checkout synchronization", () => {
       expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# staged by hand\n")
     })
 
+    // @failure #42690 (live 2026-12-09 05:40Z, /hh): a writer's own checkout projection staged a landed path's new
+    // content and stopped, leaving refs/heads/main at an older published commit. The index then held the local tip's
+    // tree plus that one path at its landed content — no commit's tree — so every projection refused
+    // dirt-unverifiable forever, although nothing staged was local work. A staged path whose entry equals its entry
+    // at the projection target is that landing's own content; the projection carries it, and anything else still
+    // refuses (@chief 51a36187).
+    // @level l1 @consumer state-checkout-sync and every projectCheckout caller @testonly none
+    describe("staged paths already at the landing's content (#42690)", () => {
+      function fixture() {
+        const original = remoteFixture()
+        const local = git(original.checkout, "rev-parse", "HEAD")
+        // The live shape: another path lands first (e1e91221), then the staged path's own landing (fd9434f5).
+        original.landAtOrigin("bystander.md", "# bystander moved\n")
+        const tip = original.landAtOrigin("tracked.md", "# landed tick\n")
+        git(original.checkout, "fetch", "-q", "origin")
+        return { ...original, local, tip }
+      }
+
+      test("an index holding the local tip plus one path at the target's content projects to the target", async () => {
+        const { checkout, local, tip } = fixture()
+        writeFileSync(join(checkout, "tracked.md"), "# landed tick\n")
+        git(checkout, "add", "tracked.md")
+        // No commit's tree: the bystander landing is absent from the index.
+        expect(git(checkout, "write-tree")).not.toBe(git(checkout, "rev-parse", `${tip}^{tree}`))
+        expect(git(checkout, "rev-parse", "HEAD")).toBe(local)
+
+        const result = await runCli(["project", checkout])
+        expect(result.stderr).toBe("")
+        expect(result.code).toBe(0)
+        expect(git(checkout, "rev-parse", "HEAD")).toBe(tip)
+        expect(git(checkout, "write-tree")).toBe(git(checkout, "rev-parse", `${tip}^{tree}`))
+        expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# landed tick\n")
+        expect(readFileSync(join(checkout, "bystander.md"), "utf8")).toBe("# bystander moved\n")
+        expect(git(checkout, "status", "--porcelain")).toBe("")
+      })
+
+      test("a staged path at any other content still refuses, exit 4, changing nothing", async () => {
+        const { checkout, local } = fixture()
+        writeFileSync(join(checkout, "tracked.md"), "# local work, not the landing\n")
+        git(checkout, "add", "tracked.md")
+        const indexBefore = git(checkout, "write-tree")
+
+        const result = await runCli(["project", checkout])
+        expect(result.code).toBe(4)
+        expect(result.stderr).toContain("kind=dirt-unverifiable")
+        expect(git(checkout, "rev-parse", "HEAD")).toBe(local)
+        expect(git(checkout, "write-tree")).toBe(indexBefore)
+        expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# local work, not the landing\n")
+      })
+
+      test("one staged path at the target's content beside one that is not still refuses", async () => {
+        const { checkout, local } = fixture()
+        writeFileSync(join(checkout, "tracked.md"), "# landed tick\n")
+        writeFileSync(join(checkout, "bystander.md"), "# not what landed\n")
+        git(checkout, "add", "tracked.md", "bystander.md")
+        const indexBefore = git(checkout, "write-tree")
+
+        const result = await runCli(["project", checkout])
+        expect(result.code).toBe(4)
+        expect(result.stderr).toContain("kind=dirt-unverifiable")
+        expect(git(checkout, "rev-parse", "HEAD")).toBe(local)
+        expect(git(checkout, "write-tree")).toBe(indexBefore)
+      })
+    })
+
     // @failure Git-normalized staged HEAD bytes brick projection, or their admission overwrites unique local work.
     // @level l1 @consumer projectCheckout fast-forward callers @testonly none
     describe("normalized HEAD index", () => {

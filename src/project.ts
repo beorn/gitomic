@@ -788,6 +788,57 @@ function verifyNormalizedMerge(
   }
 }
 
+/** More staged paths than this are never judged path by path: the index refuses as before. */
+const LANDED_STAGED_PATHS_MAX = 1000
+
+/**
+ * #42690 (@chief 51a36187): a writer's own projection that staged a landed path's new content and stopped leaves the
+ * index at `tip`'s tree plus those paths — no commit's tree, so the ancestor walk finds nothing and every projection
+ * refused forever (live 2026-12-09 05:40Z, /hh). When the projection target `to` descends from `tip` and EVERY path the
+ * index stages against `tip` already holds its entry (mode and blob, or absence) at `to`, the staged content is that
+ * landing's own and nothing local is at stake: the two-way merge from `tip` keeps an entry that already equals the
+ * target's. Any other staged path, or any read that fails, keeps the refusal.
+ */
+function stagedPathsAlreadyLanded(
+  repoRoot: string,
+  tip: string,
+  to: string | undefined,
+  baseEnv?: NodeJS.ProcessEnv,
+):
+  | { readonly kind: "landed" }
+  | { readonly kind: "not-landed" }
+  | { readonly kind: "unreadable"; readonly detail: string } {
+  if (to === undefined || to === tip) return { kind: "not-landed" }
+  const forward = git(repoRoot, readonlyArgs(["merge-base", "--is-ancestor", tip, to]), undefined, baseEnv)
+  if (forward.status === 1) return { kind: "not-landed" }
+  if (forward.status !== 0) {
+    return {
+      kind: "unreadable",
+      detail: `whether ${to} descends from ${tip} could not be read (${gitDetail(forward)})`,
+    }
+  }
+  const staged = git(
+    repoRoot,
+    readonlyArgs(["diff-index", "--cached", "--name-only", "-z", tip, "--"]),
+    undefined,
+    baseEnv,
+  )
+  if (staged.status !== 0) {
+    return { kind: "unreadable", detail: `the paths staged against ${tip} could not be read (${gitDetail(staged)})` }
+  }
+  const paths = nulPaths(staged.stdout)
+  if (paths.length === 0 || paths.length > LANDED_STAGED_PATHS_MAX) return { kind: "not-landed" }
+  const atTarget = git(
+    repoRoot,
+    readonlyArgs(["diff-index", "--cached", "--quiet", to, "--", ...paths.map((path) => `:(literal)${path}`)]),
+    undefined,
+    baseEnv,
+  )
+  if (atTarget.status === 0) return { kind: "landed" }
+  if (atTarget.status === 1) return { kind: "not-landed" }
+  return { kind: "unreadable", detail: `the staged paths could not be compared with ${to} (${gitDetail(atTarget)})` }
+}
+
 /**
  * Bring an index that still holds an ANCESTOR's tree forward to `tip`, before any projection judges the ref.
  *
@@ -888,6 +939,11 @@ function carryIndexTo(
   }
   if (match === undefined) {
     if (unclassifiedRecovery !== undefined) return unclassifiedRecovery
+    const landed = stagedPathsAlreadyLanded(repoRoot, tip, alreadyAt, baseEnv)
+    if (landed.kind === "landed") return { ok: true, expectedDirtyPaths: expected }
+    if (landed.kind === "unreadable") {
+      return refuse(`${ref} in the checkout ${repoRoot}: ${landed.detail}. Nothing was changed.`)
+    }
     return refuse(
       `${ref} in the checkout ${repoRoot}: the index holds neither ${tip}'s tree nor that of any of its ` +
         `${scanned - 1} first-parent ancestors, so it carries staged changes no projection may overwrite. ` +
