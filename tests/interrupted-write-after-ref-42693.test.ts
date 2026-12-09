@@ -64,7 +64,11 @@ describe("hh #42693 A: a held index lock is never read as a current checkout", (
       ...(recovery ? { recovery: true as const } : {}),
     })
     expect(outcome.ok).toBe(false)
-    expect(outcome.kind).toBe("index-locked")
+    // An ordinary projection waits the lock out; recovery refuses with the facts it read (a dead writer's lock).
+    expect(outcome.kind).toBe(recovery ? "dirt-unverifiable" : "index-locked")
     expect(outcome.ok === false ? outcome.error : "").toContain("index.lock")
+    if (recovery) {
+      expect(outcome.ok === false ? outcome.error : "").toContain("Recovery refusal facts")
+    }
   })
 })

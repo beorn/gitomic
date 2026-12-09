@@ -1791,17 +1791,25 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
     const lockPath = index.ok ? `${index.indexPath}.lock` : undefined
     const lockAgeMs = lockPath === undefined ? null : lockAgeOf(lockPath)
     if (lockPath !== undefined && lockAgeMs !== null) {
+      const held =
+        `${ref} in ${repoRoot} is at ${to}, but ${lockPath} is held (${Math.round(lockAgeMs)} ms old): a git ` +
+        "writer is mid-write or died mid-write, so the checkout is not provably current. Nothing was changed"
+      // Recovery is the explicit pass over a dead writer's leftovers: waiting cannot clear its lock, so it refuses with
+      // the facts it read. An ordinary projection waits on the lock like any other (a live hook lets go).
+      if (request.recovery === true) {
+        return {
+          ok: false,
+          kind: "dirt-unverifiable",
+          error: `${held}; recovery did not run over it.${recoveryRefusalFacts(repoRoot, from, from, to, baseEnv)}`,
+        }
+      }
       return {
         ok: false,
         kind: "index-locked",
         gitDetail: "the index lock was held with the ref already at the landing",
         lockPath,
         lockAgeMs,
-        error:
-          `${ref} in ${repoRoot} is at ${to}, but ${lockPath} is held (${Math.round(lockAgeMs)} ms old): a git ` +
-          "writer is mid-write or died mid-write, so the checkout is not provably current. Nothing was changed; " +
-          "an old lock is a dead writer's, and `km daemon recover-checkout` reads what it left." +
-          (request.recovery === true ? recoveryRefusalFacts(repoRoot, from, from, to, baseEnv) : ""),
+        error: `${held}; an old lock is a dead writer's, and \`km daemon recover-checkout\` reads what it left.`,
       }
     }
   }
