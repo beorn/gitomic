@@ -164,6 +164,11 @@ export type Events = {
   head(): Promise<Oid | null>
   events(options?: EventsRead): Promise<Event[]>
   /**
+   * The events with these exact ids, in the order named, each equal to `events({ at: id, limit: 1 })[0]`, read in
+   * one backend call (#43200). A missing id, or one that is not an event, throws naming it.
+   */
+  eventsExact(ids: readonly Oid[]): Promise<Event[]>
+  /**
    * Read every event after `from` (or from genesis), decide, append, and replay
    * on a lost race. `message` names the transaction in errors. Long histories
    * are paged at one selected tip before `decide` runs; a missing boundary is
@@ -622,6 +627,19 @@ export async function openEvents(options: EventsOptions): Promise<Events> {
 
   const label = `${repo} ${ref}`
 
+  /** A backend without `readCommits` reads each commit and first parent in turn; same result, more reads. */
+  const readCommitsOneByOne = async (oids: readonly Oid[]) => {
+    const commits: CommitMeta[] = []
+    const parents = new Map<Oid, CommitMeta>()
+    for (const oid of oids) {
+      const meta = await backend.readCommit(repo, oid)
+      commits.push(meta)
+      const first = meta.parents[0]
+      if (first !== undefined && !parents.has(first)) parents.set(first, await backend.readCommit(repo, first))
+    }
+    return { commits, parents }
+  }
+
   return {
     head: tip,
     async events(read = {}) {
@@ -646,6 +664,22 @@ export async function openEvents(options: EventsOptions): Promise<Events> {
             ).events
       // The walk is newest-first.
       return read.order === "newest-first" ? events : events.reverse()
+    },
+    async eventsExact(ids) {
+      const wanted = ids.map((id) => validateOid(id, "eventsExact ids must be event ids"))
+      if (wanted.length === 0) return []
+      const read =
+        backend.readCommits === undefined
+          ? await readCommitsOneByOne(wanted)
+          : await backend.readCommits(repo, wanted, { withFirstParents: true })
+      return read.commits.map((meta) => {
+        const first = meta.parents[0]
+        const parent = first === undefined ? undefined : read.parents.get(first)
+        // The same decode as a one-event chain read: the commit and its first parent, so a first event reads parent null.
+        const [event] = toEvents(parent === undefined ? [meta] : [meta, parent], ref).events
+        if (event?.id !== meta.oid) throw new Error(`${ref}: ${meta.oid} is not an event`)
+        return event
+      })
     },
     async transact(decide, message, transactOptions = {}) {
       rejectLegacyProvenance(transactOptions)

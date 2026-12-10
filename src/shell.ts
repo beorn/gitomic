@@ -400,6 +400,8 @@ export function createShellRuntime(options: ShellBackendOptions = {}): {
     },
     readHistory: async (repo, tips, historyOptions) =>
       readHistory(await resolveGitDir(repo), tips, historyOptions, baseEnv),
+    readCommits: async (repo, oids, commitsOptions) =>
+      readCommits(await resolveGitDir(repo), oids, commitsOptions, baseEnv),
     countHistory: async (repo, tip) => countHistory(await resolveGitDir(repo), tip, baseEnv),
     writeGenesis: async (repo) => {
       const gitdir = await resolveGitDir(repo)
@@ -2778,6 +2780,52 @@ async function readHistory(
     { baseEnv, input: revisions, env: { GIT_FLUSH: "0" } },
   )
   return decodeHistoryOutput(output)
+}
+
+/**
+ * The exact commits named, and with `withFirstParents` their first parents, in ONE `git rev-list --no-walk`
+ * (#43200): a queue read used to spend one process per retained anchor, 427 of them on 2026-12-09. Each line on
+ * stdin names one revision, `<oid>` or `<oid>^`, so no history is walked; a missing object fails the process,
+ * and git's error names it.
+ */
+async function readCommits(
+  repo: string,
+  oids: readonly Oid[],
+  options: { readonly withFirstParents?: boolean } = {},
+  baseEnv?: NodeJS.ProcessEnv,
+): Promise<{ commits: CommitMeta[]; parents: ReadonlyMap<Oid, CommitMeta> }> {
+  for (const oid of oids) validateOid(oid, "invalid commit oid")
+  if (oids.length === 0) return { commits: [], parents: new Map() }
+  const unique = [...new Set(oids)]
+  const revisions = unique.flatMap((oid) => (options.withFirstParents === true ? [oid, `${oid}^`] : [oid]))
+  const output = await git(
+    repo,
+    [
+      "rev-list",
+      "--no-walk=unsorted",
+      "--no-commit-header",
+      "--format=%H%x00%P%x00%ct%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x00",
+      "--stdin",
+    ],
+    { baseEnv, input: `${revisions.join("\n")}\n`, env: { GIT_FLUSH: "0" } },
+  )
+  const byOid = new Map((await decodeHistoryOutput(output)).map((meta) => [meta.oid, meta] as const))
+  const commits = oids.map((oid) => {
+    const meta = byOid.get(oid)
+    if (meta === undefined) throw new Error(`readCommits: ${repo} returned no commit ${oid}`)
+    return meta
+  })
+  const parents = new Map<Oid, CommitMeta>()
+  if (options.withFirstParents === true) {
+    for (const meta of commits) {
+      const first = meta.parents[0]
+      if (first === undefined) continue
+      const parent = byOid.get(first)
+      if (parent === undefined) throw new Error(`readCommits: ${repo} returned no first parent ${first} of ${meta.oid}`)
+      parents.set(first, parent)
+    }
+  }
+  return { commits, parents }
 }
 
 /** Fields decoded between cooperative yields (#38805); one slice is a few hundred microseconds of work. */

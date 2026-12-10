@@ -281,6 +281,16 @@ export type GitomicBackend = {
   head(repo: string, ref: string): Promise<Oid>
   readCommit(repo: string, oid: Oid): Promise<CommitMeta>
   /**
+   * The exact commits named, in ONE read (#43200): one entry per oid named, in the order named (a repeat comes back
+   * again), and with `withFirstParents` each named commit's first parent in `parents`, keyed by oid. A missing oid
+   * throws naming it; nothing is skipped. Optional: a backend without it is read one commit at a time.
+   */
+  readCommits?(
+    repo: string,
+    oids: readonly Oid[],
+    options?: { readonly withFirstParents?: boolean },
+  ): Promise<{ commits: CommitMeta[]; parents: ReadonlyMap<Oid, CommitMeta> }>
+  /**
    * List the whole tree, or only the paths that start with a non-empty string
    * prefix: every non-tree entry's path, mode and oid, with NO value read.
    * Whether an entry is acceptable is decided where it is exposed

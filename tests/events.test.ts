@@ -1427,3 +1427,47 @@ describe("chainsUnder over an explicit ref list (#28716)", () => {
     }
   })
 })
+
+describe("exact events by id (#43200)", () => {
+  test("eventsExact reads N named events in one git process on the shell backend", async () => {
+    const fixture = await createBareRepo()
+    try {
+      const events = await openEvents({ repo: fixture.repo, ref: CHAIN, backend: createShellBackend() })
+      const inputs = Array.from({ length: 30 }, (_, index) => ({ type: "tick", title: `tick ${index}` }))
+      await events.append(inputs, { expect: null })
+      const all = await events.events()
+      const ids = [all[29]!.id, all[0]!.id, all[14]!.id, all[0]!.id]
+      const spy = vi.spyOn(childProcess, "spawn")
+      const exact = await events.eventsExact(ids)
+      expect(gitSpawns(spy)).toBe(1)
+      expect(exact.map((event) => event.id)).toEqual(ids)
+    } finally {
+      await fixture.cleanup()
+    }
+  })
+
+  test("each exact event equals the one-event read at that id, on every backend, the first event's parent null", async () => {
+    await withTargets(async (target) => {
+      const events = await openEvents({ repo: target.repo, ref: CHAIN, backend: target.backend })
+      await events.append(
+        Array.from({ length: 5 }, (_, index) => ({ type: "tick", title: `tick ${index}` })),
+        { expect: null },
+      )
+      const all = await events.events()
+      const ids = all.map((event) => event.id).reverse()
+      const single = await Promise.all(ids.map(async (id) => (await events.events({ at: id, limit: 1 }))[0]))
+      expect(await events.eventsExact(ids), target.name).toEqual(single)
+      expect((await events.eventsExact([all[0]!.id]))[0]?.parent, target.name).toBeNull()
+    })
+  })
+
+  test("a missing id is refused by name, never skipped", async () => {
+    await withTargets(async (target) => {
+      const events = await openEvents({ repo: target.repo, ref: CHAIN, backend: target.backend })
+      await events.append([{ type: "one" }], { expect: null })
+      const [one] = await events.events()
+      const missing = one!.id.replace(/^./u, (first) => (first === "0" ? "1" : "0"))
+      await expect(events.eventsExact([one!.id, missing]), target.name).rejects.toThrow(missing)
+    })
+  })
+})
