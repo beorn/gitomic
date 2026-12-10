@@ -2748,6 +2748,76 @@ describe("gitomic project and checkout synchronization", () => {
       expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# first remote landing\n")
       expect(worktreeDirtyPaths(checkout)).toEqual(["bystander.md"])
     })
+
+    // @failure hh #43302 (live /hh 2026-12-10 05:13:23Z, ten minutes of refused projections): the merge lost another
+    // git's index.lock AFTER the authored paths were staged, over a landing that also carried a foreign commit. The
+    // index then held the old tip's tree plus the authored entry: no commit's tree, so the carry refused every pass.
+    test("a merge cut off after the authored stage, over a landing that skips a commit, is carried by the next projection (#43302)", async () => {
+      const { checkout, landAtOrigin } = remoteFixture()
+      writeFileSync(join(checkout, "bystander.md"), "# local work\n")
+      landAtOrigin("skipped.md", "# a foreign landing the authored one sits on\n")
+      const landed = landAtOrigin("tracked.md", "# authored landing\n")
+      writeFileSync(join(checkout, "tracked.md"), "# authored landing\n")
+      const indexLock = join(checkout, ".git", "index.lock")
+
+      const outcome = await projectRemoteFirstFastForward({
+        repoRoot: checkout,
+        to: landed,
+        remote: "origin",
+        ref: "refs/heads/main",
+        authoredPaths: ["tracked.md"],
+        expectedDirtyPaths: ["bystander.md", "tracked.md"],
+        afterAuthoredStage: () => writeFileSync(indexLock, ""),
+      })
+      rmSync(indexLock, { force: true })
+
+      expect(outcome.ok).toBe(false)
+      expect("error" in outcome ? outcome.error : "").toContain(`The ref already holds ${landed}`)
+      expect(git(checkout, "rev-parse", "refs/heads/main"), "the ref moved").toBe(landed)
+      // The live shape: the authored entry is staged, the skipped commit's path is not.
+      expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("skipped.md")
+
+      const carried = await projectRemoteFirstFastForward({
+        repoRoot: checkout,
+        to: landed,
+        remote: "origin",
+        ref: "refs/heads/main",
+        expectedDirtyPaths: ["bystander.md"],
+      })
+      expect(carried.ok, "error" in carried ? carried.error : "").toBe(true)
+      expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(landed)
+      expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("")
+      expect(readFileSync(join(checkout, "skipped.md"), "utf8")).toBe("# a foreign landing the authored one sits on\n")
+      expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# authored landing\n")
+      expect(worktreeDirtyPaths(checkout)).toEqual(["bystander.md"])
+    })
+
+    test("a staged edit no recent ancestor holds still refuses: the #43302 carry adopts only landed history", async () => {
+      const { checkout, landAtOrigin } = remoteFixture()
+      const landed = landAtOrigin("tracked.md", "# first remote landing\n")
+      const first = await projectRemoteFirstFastForward({
+        repoRoot: checkout,
+        to: landed,
+        remote: "origin",
+        ref: "refs/heads/main",
+        expectedDirtyPaths: [],
+      })
+      expect(first.ok, "error" in first ? first.error : "").toBe(true)
+      writeFileSync(join(checkout, "tracked.md"), "# a local edit someone staged\n")
+      git(checkout, "add", "tracked.md")
+      const indexBefore = git(checkout, "ls-files", "-s", "tracked.md")
+
+      const again = await projectRemoteFirstFastForward({
+        repoRoot: checkout,
+        to: landed,
+        remote: "origin",
+        ref: "refs/heads/main",
+        expectedDirtyPaths: [],
+      })
+      expect(again.ok).toBe(false)
+      expect(git(checkout, "ls-files", "-s", "tracked.md"), "the staged edit is kept").toBe(indexBefore)
+      expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# a local edit someone staged\n")
+    })
   })
 
   // hh #42693 (@cto 444b9bad nit): the rollback gives a matching path its bytes back as Git would check them out: the
