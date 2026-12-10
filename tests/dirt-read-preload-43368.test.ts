@@ -4,6 +4,7 @@
 // @consumer km2 vault runDeferredCheck (verifyCheckoutDirt with { preloadIndex: false }), every worktreeDirtyPaths caller
 /**
  * @reach fs-walk <fixture-only: checkout directory reads use temporary repositories>
+ * @testonly none
  */
 import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"

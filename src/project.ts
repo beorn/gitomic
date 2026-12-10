@@ -518,7 +518,12 @@ export function worktreeDirtyPaths(
   let tracked = source.cached
   if (source.head !== undefined) {
     const preload = options.preloadIndex === false ? ["-c", "core.preloadIndex=false"] : []
-    const result = git(repoRoot, readonlyArgs([...preload, "diff", "--name-only", "-z", "HEAD", "--"]), undefined, baseEnv)
+    const result = git(
+      repoRoot,
+      readonlyArgs([...preload, "diff", "--name-only", "-z", "HEAD", "--"]),
+      undefined,
+      baseEnv,
+    )
     if (result.status !== 0) throw new Error(`read tracked worktree dirt failed: ${gitDetail(result)}`)
     tracked = nulPaths(result.stdout)
   }
