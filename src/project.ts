@@ -1790,7 +1790,10 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
     const index = actualIndexPath(repoRoot, baseEnv)
     const lockPath = index.ok ? `${index.indexPath}.lock` : undefined
     const lockAgeMs = lockPath === undefined ? null : lockAgeOf(lockPath)
-    if (lockPath !== undefined && lockAgeMs !== null) {
+    // A clean read (index and worktree both equal HEAD) is current whoever holds the lock: another git reading or
+    // refreshing the index changes nothing a projection owns. Only dirt under a held lock is a writer mid-write.
+    const dirt = lockPath !== undefined && lockAgeMs !== null ? readDirt(repoRoot, baseEnv) : undefined
+    if (lockPath !== undefined && lockAgeMs !== null && dirt !== undefined && !(dirt.ok && dirt.paths.length === 0)) {
       const held =
         `${ref} in ${repoRoot} is at ${to}, but ${lockPath} is held (${Math.round(lockAgeMs)} ms old): a git ` +
         "writer is mid-write or died mid-write, so the checkout is not provably current. Nothing was changed"
@@ -1799,7 +1802,6 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
       if (request.recovery === true) {
         // The ref already names the landing, so the raw comparison has no transition to weigh: the dirt read
         // without the lock is what names the paths the dead writer left unwritten.
-        const dirt = readDirt(repoRoot, baseEnv)
         const observed = dirt.ok ? `[${dirt.paths.join(", ")}]` : `unreadable (${dirt.detail})`
         return {
           ok: false,
