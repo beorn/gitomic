@@ -34,6 +34,7 @@ import {
   projectCheckout,
   projectRemoteFirstFastForward,
   synchronizeCheckoutToCommit,
+  verifyCheckoutDirt,
   worktreeDirtyPaths,
   worktreeByteDifferences,
 } from "../src/index.js"
@@ -1079,6 +1080,93 @@ describe("gitomic project and checkout synchronization", () => {
       expect(spawned.mock.calls).toHaveLength(1)
       expect(spawned.mock.calls[0]![2]?.env?.GITOMIC_MARKER).toBe("explicit")
       expect(spawned.mock.calls[0]![2]?.env?.GITOMIC_SYNTHETIC_SECRET).toBeUndefined()
+    })
+
+    /** A checkout one commit behind its branch (a.md changed), with an untracked note.md the person keeps. */
+    function behindByOne(): { repo: string; from: string; to: string } {
+      const root = mkdtempSync(join(tmpdir(), "gitomic-defer-dirt-"))
+      roots.push(root)
+      git(root, "init", "-q", "--initial-branch=main", "r")
+      const repo = join(root, "r")
+      writeFileSync(join(repo, "a.md"), "one\n")
+      git(repo, "add", "-A")
+      git(repo, "commit", "-qm", "one")
+      const from = git(repo, "rev-parse", "HEAD")
+      writeFileSync(join(repo, "a.md"), "two\n")
+      git(repo, "commit", "-qam", "two")
+      const to = git(repo, "rev-parse", "HEAD")
+      git(repo, "read-tree", "-m", "-u", to, from)
+      writeFileSync(join(repo, "note.md"), "mine\n")
+      return { repo, from, to }
+    }
+    const dirtReads = () =>
+      vi.mocked(spawnSync).mock.calls.filter((c) => {
+        const args = c[1] as string[]
+        return args.includes("diff") && args.includes("--name-only") && args.includes("HEAD")
+      }).length
+
+    test("#43368: deferDirtCheck leaves out the post-merge dirt read; verifyCheckoutDirt later answers what the inline check answers", () => {
+      const inline = behindByOne()
+      vi.mocked(spawnSync).mockClear()
+      const now = synchronizeCheckoutToCommit({
+        repoRoot: inline.repo,
+        from: inline.from,
+        to: inline.to,
+        ref: "refs/heads/main",
+        expectedDirtyPaths: ["note.md"],
+      })
+      const inlineReads = dirtReads()
+      expect(now).toMatchObject({ ok: true, kind: "synchronized", dirtyPaths: ["note.md"] })
+      expect(now).not.toHaveProperty("deferredDirtCheck")
+
+      const deferred = behindByOne()
+      vi.mocked(spawnSync).mockClear()
+      const later = synchronizeCheckoutToCommit({
+        repoRoot: deferred.repo,
+        from: deferred.from,
+        to: deferred.to,
+        ref: "refs/heads/main",
+        expectedDirtyPaths: ["note.md"],
+        deferDirtCheck: true,
+      })
+      expect(dirtReads()).toBe(inlineReads - 1)
+      expect(later).toMatchObject({ ok: true, kind: "synchronized", dirtyPaths: ["note.md"] })
+      // The bytes are already the landing's: only the proof waits.
+      expect(readFileSync(join(deferred.repo, "a.md"), "utf8")).toBe("two\n")
+      if (!later.ok || later.kind !== "synchronized" || later.deferredDirtCheck === undefined)
+        throw new Error("no deferred check returned")
+      vi.mocked(spawnSync).mockClear()
+      expect(verifyCheckoutDirt(later.deferredDirtCheck)).toEqual({
+        ok: true,
+        kind: "synchronized",
+        dirtyPaths: ["note.md"],
+      })
+      expect(dirtReads()).toBe(1)
+    })
+
+    test("#43368: a deferred check whose dirt moved meanwhile refuses dirt-changed, naming both pathsets, as the inline check does", () => {
+      const { repo, from, to } = behindByOne()
+      const later = synchronizeCheckoutToCommit({
+        repoRoot: repo,
+        from,
+        to,
+        ref: "refs/heads/main",
+        expectedDirtyPaths: ["note.md"],
+        deferDirtCheck: true,
+      })
+      if (!later.ok || later.kind !== "synchronized" || later.deferredDirtCheck === undefined)
+        throw new Error("no deferred check returned")
+      // The person saves another file between the answer and the check.
+      writeFileSync(join(repo, "a.md"), "theirs\n")
+      const checked = verifyCheckoutDirt(later.deferredDirtCheck)
+      expect(checked).toMatchObject({
+        ok: false,
+        kind: "dirt-changed",
+        expectedDirtyPaths: ["note.md"],
+        observedDirtyPaths: ["a.md", "note.md"],
+      })
+      if (checked.ok) throw new Error("unreachable")
+      expect(checked.error).toContain(`refs/heads/main in the checkout ${repo} advanced ${from} -> ${to}`)
     })
 
     test("synchronizeCheckoutToCommit refuses when on wrong branch", () => {
