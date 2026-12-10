@@ -104,6 +104,23 @@ export interface CheckoutSyncRequest {
    * them before staging exactly them, and never writes one. Repository-relative, as every gitomic path is.
    */
   readonly authoredPaths?: readonly string[] | undefined
+  /**
+   * Skip the read that proves the dirt after the merge, and return that proof as `deferredDirtCheck` for the caller to
+   * run with `verifyCheckoutDirt` once it has answered its own request (#43368: the read was ~130 ms of every km2
+   * update). Index and working tree still hold `to` when this returns; only the proof that nothing else moved waits.
+   */
+  readonly deferDirtCheck?: true | undefined
+}
+
+/** The proof a synchronization deferred: run it with `verifyCheckoutDirt`, which is the same check the inline path runs. */
+export interface DeferredDirtCheck {
+  readonly repoRoot: string
+  readonly ref: string
+  readonly from: string
+  readonly to: string
+  /** The pathset the checkout must still be dirty with, sorted. */
+  readonly expectedDirtyPaths: readonly string[]
+  readonly baseEnv?: NodeJS.ProcessEnv | undefined
 }
 
 export type CheckoutSyncOutcome =
@@ -119,6 +136,8 @@ export type CheckoutSyncOutcome =
        * index before the merge (39567). Named so the caller logs one line each; every replaced byte is in history.
        */
       readonly restoredStaleRendering?: readonly StaleRendering[]
+      /** Set when the request deferred the dirt proof: `dirtyPaths` is then the expected pathset, not yet read back. */
+      readonly deferredDirtCheck?: DeferredDirtCheck
     }
   /** The ref did not move, so there is nothing to bring forward. */
   | {
@@ -1901,6 +1920,28 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
       }
     }
   }
+  const check: DeferredDirtCheck = { repoRoot, ref, from, to, expectedDirtyPaths: expected, baseEnv }
+  if (request.deferDirtCheck === true) {
+    return {
+      ok: true,
+      kind: "synchronized",
+      dirtyPaths: expected,
+      ...repaired,
+      ...restoredFacts,
+      deferredDirtCheck: check,
+    }
+  }
+  const verified = verifyCheckoutDirt(check)
+  return verified.ok ? { ...verified, ...repaired, ...restoredFacts } : verified
+}
+
+/**
+ * The proof that a synchronization left exactly the expected dirt: read the checkout's dirt back and compare it. The
+ * inline path of `synchronizeCheckoutToCommit` runs it; a caller that deferred it runs it later on the check it got.
+ * Every refusal names the checkout, the branch and both commits, as the inline one always has.
+ */
+export function verifyCheckoutDirt(check: DeferredDirtCheck): CheckoutSyncOutcome {
+  const { repoRoot, ref, from, to, expectedDirtyPaths: expected, baseEnv } = check
   const remaining = readDirt(repoRoot, baseEnv)
   if (!remaining.ok) {
     return {
@@ -1923,7 +1964,7 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
         `[${remaining.paths.join(", ")}].`,
     }
   }
-  return { ok: true, kind: "synchronized", dirtyPaths: remaining.paths, ...repaired, ...restoredFacts }
+  return { ok: true, kind: "synchronized", dirtyPaths: remaining.paths }
 }
 
 export interface RemoteFirstProjectionRequest {
