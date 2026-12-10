@@ -900,6 +900,64 @@ function stagedPathsAlreadyLanded(
   return { kind: "unreadable", detail: `the staged paths could not be compared with ${to} (${gitDetail(atTarget)})` }
 }
 
+/** How many of `tip`'s first-parent ancestors an index cut off after its authored stage is compared with. */
+const AUTHORED_STAGE_ANCESTORS_MAX = 64
+
+/**
+ * hh #43302 (live /hh 2026-12-10 05:13:23Z): a projection moves the ref, stages the landing's authored paths, then its
+ * real-index merge can lose another git's index.lock. The index then holds the old tip's tree plus the authored entries
+ * of `tip`: no commit's tree, so the ancestor walk finds nothing. Find the recent first-parent ancestor whose entries
+ * the index holds on EVERY path where it differs from `tip`: everything staged is then either `tip`'s own or that
+ * ancestor's committed content, never a local edit, and the carry may bring it forward from that ancestor. A path
+ * staged with content no such ancestor holds, or any failed read, keeps the refusal.
+ */
+function authoredStageAncestor(
+  repoRoot: string,
+  tip: string,
+  baseEnv?: NodeJS.ProcessEnv,
+):
+  | { readonly kind: "found"; readonly ancestor: string }
+  | { readonly kind: "none" }
+  | { readonly kind: "unreadable"; readonly detail: string } {
+  const staged = git(
+    repoRoot,
+    readonlyArgs(["diff-index", "--cached", "--name-only", "-z", tip, "--"]),
+    undefined,
+    baseEnv,
+  )
+  if (staged.status !== 0) {
+    return { kind: "unreadable", detail: `the paths staged against ${tip} could not be read (${gitDetail(staged)})` }
+  }
+  const paths = nulPaths(staged.stdout)
+  if (paths.length === 0 || paths.length > LANDED_STAGED_PATHS_MAX) return { kind: "none" }
+  const walk = git(
+    repoRoot,
+    readonlyArgs(["rev-list", "--first-parent", "--skip=1", `--max-count=${AUTHORED_STAGE_ANCESTORS_MAX}`, tip, "--"]),
+    undefined,
+    baseEnv,
+  )
+  if (walk.status !== 0) {
+    return { kind: "unreadable", detail: `the first-parent ancestors of ${tip} could not be read (${gitDetail(walk)})` }
+  }
+  const pathspec = paths.map((path) => `:(literal)${path}`)
+  for (const ancestor of walk.stdout.split("\n").filter(Boolean)) {
+    const same = git(
+      repoRoot,
+      readonlyArgs(["diff-index", "--cached", "--quiet", ancestor, "--", ...pathspec]),
+      undefined,
+      baseEnv,
+    )
+    if (same.status === 0) return { kind: "found", ancestor }
+    if (same.status !== 1) {
+      return {
+        kind: "unreadable",
+        detail: `the staged paths could not be compared with ${ancestor} (${gitDetail(same)})`,
+      }
+    }
+  }
+  return { kind: "none" }
+}
+
 /**
  * Bring an index that still holds an ANCESTOR's tree forward to `tip`, before any projection judges the ref.
  *
@@ -1005,9 +1063,17 @@ function carryIndexTo(
     if (landed.kind === "unreadable") {
       return refuse(`${ref} in the checkout ${repoRoot}: ${landed.detail}. Nothing was changed.`)
     }
+    const cutOff = authoredStageAncestor(repoRoot, tip, baseEnv)
+    if (cutOff.kind === "unreadable") {
+      return refuse(`${ref} in the checkout ${repoRoot}: ${cutOff.detail}. Nothing was changed.`)
+    }
+    if (cutOff.kind === "found") match = `${cutOff.ancestor} `
+  }
+  if (match === undefined) {
     return refuse(
       `${ref} in the checkout ${repoRoot}: the index holds neither ${tip}'s tree nor that of any of its ` +
-        `${scanned - 1} first-parent ancestors, so it carries staged changes no projection may overwrite. ` +
+        `${scanned - 1} first-parent ancestors, nor, on every path it stages, the entries of one of the nearest ` +
+        `${AUTHORED_STAGE_ANCESTORS_MAX}, so it carries staged changes no projection may overwrite. ` +
         "Nothing was changed; project again once the index holds one of those trees.",
     )
   }
@@ -2109,6 +2175,11 @@ export interface RemoteFirstProjectionRequest {
    * set it.
    */
   readonly afterRefAdvance?: (() => void) | undefined
+  /**
+   * Test seam (hh #43302): invoked after the authored paths were staged and before the real index merge, so a test
+   * can fail that merge the way another git's index.lock did live. Production callers never set it.
+   */
+  readonly afterAuthoredStage?: (() => void) | undefined
 }
 
 export type RemoteFirstProjectionOutcome =
@@ -2522,8 +2593,9 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
   }
   request.afterRefAdvance?.()
   // The ref holds `to` from here on. Every path staged below was proven to hold the landing's own entry, so a failure
-  // leaves the index at the old tree plus entries of `to` itself: behind the ref, never staged over the old tip, and
-  // the next projection carries it forward (#42690's carry adopts exactly that). So nothing here is undone.
+  // leaves the index at the old tree plus entries of `to` itself: behind the ref, never staged over the old tip. That
+  // index is no commit's tree when the landing spans more than the authored commit; the next projection's carry
+  // adopts it through authoredStageAncestor (hh #43302), not the ancestor-tree walk. So nothing here is undone.
   const behind = `The ref already holds ${to}; the checkout was not brought forward to it, and the next projection carries it forward.`
   const authored = stageAuthoredPaths(
     repoRoot,
@@ -2536,6 +2608,7 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
     carried.normalized,
   )
   if (!authored.ok) return { ...authored.outcome, error: `${authored.outcome.error} ${behind}` }
+  request.afterAuthoredStage?.()
   const normalized = authored.normalized ?? carried.normalized
   const base = authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? localTip
   journalIndex(repoRoot, { site: "projectFetchedCommit", command: "read-tree -m -u", ref, from: base, to })
