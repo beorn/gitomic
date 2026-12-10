@@ -112,7 +112,11 @@ export interface CheckoutSyncRequest {
   readonly deferDirtCheck?: true | undefined
 }
 
-/** The proof a synchronization deferred: run it with `verifyCheckoutDirt`, which is the same check the inline path runs. */
+/**
+ * The proof a synchronization deferred: run it with `verifyCheckoutDirt`, which is the same check the inline path runs.
+ * A caller that defers must run it before its next write to that checkout, and must treat a refusal as the checkout
+ * being behind: refuse that write by name rather than write over dirt nothing proved.
+ */
 export interface DeferredDirtCheck {
   readonly repoRoot: string
   readonly ref: string
