@@ -498,11 +498,27 @@ function worktreeSourcePaths(repoRoot: string, baseEnv?: NodeJS.ProcessEnv, incl
   return { head: head.status === 0 ? head.stdout.trim() : undefined, cached, untracked: nulPaths(untracked.stdout) }
 }
 
-export function worktreeDirtyPaths(repoRoot: string, baseEnv?: NodeJS.ProcessEnv): string[] {
+/** How one dirt read runs; the answer never depends on it. */
+export interface DirtReadOptions {
+  /**
+   * `false` reads with core.preloadIndex=false: git stats the index on one thread instead of up to 20. hh #43368
+   * (@cto f0025bb9): on a 44k-entry checkout and 32 cores, `diff HEAD` costs 21 ms wall and 239 ms CPU with the
+   * threads, 72 ms wall and 71 ms CPU without. For a read nobody waits on (a deferred dirt proof), pass `false`.
+   * Omitted: git's default (threads on).
+   */
+  readonly preloadIndex?: boolean | undefined
+}
+
+export function worktreeDirtyPaths(
+  repoRoot: string,
+  baseEnv?: NodeJS.ProcessEnv,
+  options: DirtReadOptions = {},
+): string[] {
   const source = worktreeSourcePaths(repoRoot, baseEnv)
   let tracked = source.cached
   if (source.head !== undefined) {
-    const result = git(repoRoot, readonlyArgs(["diff", "--name-only", "-z", "HEAD", "--"]), undefined, baseEnv)
+    const preload = options.preloadIndex === false ? ["-c", "core.preloadIndex=false"] : []
+    const result = git(repoRoot, readonlyArgs([...preload, "diff", "--name-only", "-z", "HEAD", "--"]), undefined, baseEnv)
     if (result.status !== 0) throw new Error(`read tracked worktree dirt failed: ${gitDetail(result)}`)
     tracked = nulPaths(result.stdout)
   }
@@ -1829,9 +1845,9 @@ function unstageAuthoredPaths(
   return reset.status === 0 ? undefined : gitDetail(reset)
 }
 
-function readDirt(repoRoot: string, baseEnv?: NodeJS.ProcessEnv): DirtRead {
+function readDirt(repoRoot: string, baseEnv?: NodeJS.ProcessEnv, options?: DirtReadOptions): DirtRead {
   try {
-    return { ok: true, paths: worktreeDirtyPaths(repoRoot, baseEnv) }
+    return { ok: true, paths: worktreeDirtyPaths(repoRoot, baseEnv, options) }
   } catch (error) {
     return { ok: false, detail: error instanceof Error ? error.message : String(error) }
   }
@@ -2148,10 +2164,11 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
  * The proof that a synchronization left exactly the expected dirt: read the checkout's dirt back and compare it. The
  * inline path of `synchronizeCheckoutToCommit` runs it; a caller that deferred it runs it later on the check it got.
  * Every refusal names the checkout, the branch and both commits, as the inline one always has.
+ * `options` changes only how the dirt is read (hh #43368: a deferred caller passes `{ preloadIndex: false }`).
  */
-export function verifyCheckoutDirt(check: DeferredDirtCheck): CheckoutSyncOutcome {
+export function verifyCheckoutDirt(check: DeferredDirtCheck, options?: DirtReadOptions): CheckoutSyncOutcome {
   const { repoRoot, ref, from, to, expectedDirtyPaths: expected, baseEnv } = check
-  const remaining = readDirt(repoRoot, baseEnv)
+  const remaining = readDirt(repoRoot, baseEnv, options)
   if (!remaining.ok) {
     return {
       ok: false,

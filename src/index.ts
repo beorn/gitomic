@@ -193,6 +193,7 @@ export {
   type CheckoutSyncOutcome,
   type CheckoutSyncRequest,
   type DeferredDirtCheck,
+  type DirtReadOptions,
   type ProjectCheckoutOutcome,
   type ProjectCheckoutRequest,
   type StateCheckoutRepairOutcome,
