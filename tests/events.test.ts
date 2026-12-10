@@ -1461,6 +1461,23 @@ describe("exact events by id (#43200)", () => {
     })
   })
 
+  test("an id naming a root commit is refused as not an event, in one git process (@cto 306be854)", async () => {
+    const fixture = await createBareRepo()
+    try {
+      const events = await openEvents({ repo: fixture.repo, ref: CHAIN, backend: createShellBackend() })
+      await events.append([{ type: "first" }, { type: "second" }], { expect: null })
+      const all = await events.events()
+      // Every chain starts at gitomic's genesis, a root commit with no parent: asking `<oid>^` of it is fatal in git.
+      const genesis = (await git(fixture.repo, "rev-list", "--max-parents=0", CHAIN)).trim()
+      const spy = vi.spyOn(childProcess, "spawn")
+      await expect(events.eventsExact([all[1]!.id, genesis as Oid])).rejects.toThrow(`${genesis} is not an event`)
+      expect(gitSpawns(spy)).toBe(1)
+      expect((await events.eventsExact([all[0]!.id]))[0]?.parent).toBeNull()
+    } finally {
+      await fixture.cleanup()
+    }
+  })
+
   test("a missing id is refused by name, never skipped", async () => {
     await withTargets(async (target) => {
       const events = await openEvents({ repo: target.repo, ref: CHAIN, backend: target.backend })

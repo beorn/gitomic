@@ -2785,8 +2785,10 @@ async function readHistory(
 /**
  * The exact commits named, and with `withFirstParents` their first parents, in ONE `git rev-list --no-walk`
  * (#43200): a queue read used to spend one process per retained anchor, 427 of them on 2026-12-09. Each line on
- * stdin names one revision, `<oid>` or `<oid>^`, so no history is walked; a missing object fails the process,
- * and git's error names it.
+ * stdin names one revision, `<oid>` or `<oid>^@` (its parents), so no history is walked. `^@` and not `^`:
+ * a root commit has no first parent, and `<root>^` is fatal for the whole batch (@cto 306be854), while `<root>^@`
+ * names nothing. Parents beyond the first are read and not returned. A missing object fails the process, and
+ * git's error names it.
  */
 async function readCommits(
   repo: string,
@@ -2797,7 +2799,7 @@ async function readCommits(
   for (const oid of oids) validateOid(oid, "invalid commit oid")
   if (oids.length === 0) return { commits: [], parents: new Map() }
   const unique = [...new Set(oids)]
-  const revisions = unique.flatMap((oid) => (options.withFirstParents === true ? [oid, `${oid}^`] : [oid]))
+  const revisions = unique.flatMap((oid) => (options.withFirstParents === true ? [oid, `${oid}^@`] : [oid]))
   const output = await git(
     repo,
     [
