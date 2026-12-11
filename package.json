@@ -38,7 +38,9 @@
     "./checkout-lock": "./src/checkout-lock.ts",
     "./events": "./src/events.ts",
     "./iso": "./src/iso.ts",
-    "./mem": "./src/mem.ts"
+    "./mem": "./src/mem.ts",
+    "./shell": "./src/shell.ts",
+    "./git-object": "./src/git-object.ts"
   },
   "publishConfig": {
     "bin": {
