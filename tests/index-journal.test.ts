@@ -88,14 +88,32 @@ describe("#42693: the real-index write journal", () => {
     expect(pruneIndexJournal(journal, new Date("2026-12-09T00:00:01Z"))).toEqual([])
   })
 
-  test("a journal that cannot be written is said once on stderr and never throws", () => {
+  test("a journal that cannot be written emits one WARN with journal, op, missing replay evidence, and permissions check", async () => {
     const dir = commonDir()
     chmodSync(dir, 0o500)
     const said = vi.spyOn(process.stderr, "write").mockImplementation(() => true)
-    expect(() => journalIndexWrite(dir, { site: "carryIndexTo", command: "read-tree -m -u" })).not.toThrow()
-    expect(() => journalIndexWrite(dir, { site: "carryIndexTo", command: "read-tree -m -u" })).not.toThrow()
+    const first = journalIndexWrite(dir, { site: "carryIndexTo", command: "read-tree -m -u" })
+    const second = journalIndexWrite(dir, { site: "carryIndexTo", command: "read-tree -m -u" })
     const notices = said.mock.calls.map(([text]) => String(text)).filter((text) => text.includes("not journaled"))
-    expect(notices.length).toBe(1)
+    expect(notices).toHaveLength(1)
+    expect(first).toBe(notices[0]?.trim())
+    expect(second).toBeUndefined()
+    expect(notices[0]).toMatch(/^WARN gitomic index-journal: index write not journaled at /u)
+    expect(notices[0]).toContain("carryIndexTo/read-tree -m -u")
+    expect(notices[0]).toContain("replay evidence missing for checkout recovery")
+    expect(notices[0]).toContain(`check journal path and permissions at ${dir}`)
+    expect(notices[0]).toContain("(said once; the write proceeds)")
+    // Both failure branches share the single WARN formatter and once-per-process gate.
+    vi.resetModules()
+    const fresh = await import("../src/index-journal.ts")
+    const unavailable = fresh.sayIndexJournalUnavailable("/repo", "git common dir unreadable", {
+      site: "stageAuthoredPaths",
+      command: "update-index",
+    })
+    expect(unavailable).toMatch(
+      /^WARN gitomic index-journal: index write not journaled at \/repo \(stageAuthoredPaths\/update-index\): git common dir unreadable; replay evidence missing for checkout recovery; check journal path and permissions at \/repo/u,
+    )
+    expect(fresh.journalIndexWrite(dir, { site: "carryIndexTo", command: "read-tree -m -u" })).toBeUndefined()
   })
 })
 

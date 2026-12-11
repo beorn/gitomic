@@ -3147,7 +3147,7 @@ function journalIndex(repoRoot: string, write: IndexWrite, baseEnv?: NodeJS.Proc
     )
     dir = common.status === 0 && common.stdout !== "" ? common.stdout : null
     indexJournalDirs.set(repoRoot, dir)
-    if (dir === null) sayIndexJournalUnavailable(repoRoot, `git common dir unreadable: ${gitDetail(common)}`)
+    if (dir === null) sayIndexJournalUnavailable(repoRoot, `git common dir unreadable: ${gitDetail(common)}`, write)
   }
   if (dir !== null) journalIndexWrite(dir, write)
 }

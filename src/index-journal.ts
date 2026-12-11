@@ -51,8 +51,8 @@ export function indexWritesPath(gitCommonDir: string, at: Date): string {
   return join(gitCommonDir, "gitomic", `index-writes.${at.toISOString().slice(0, 10)}.jsonl`)
 }
 
-/** Appends one line for `write` in the checkout whose common git dir is `gitCommonDir`. Never throws. */
-export function journalIndexWrite(gitCommonDir: string, write: IndexWrite, at: Date = new Date()): void {
+/** Appends one line for `write` under `gitCommonDir`; never throws, returns the WARN if emitted. */
+export function journalIndexWrite(gitCommonDir: string, write: IndexWrite, at: Date = new Date()): string | undefined {
   const path = indexWritesPath(gitCommonDir, at)
   const argv = process.argv.join(" ")
   const paths = write.paths ?? []
@@ -76,22 +76,20 @@ export function journalIndexWrite(gitCommonDir: string, write: IndexWrite, at: D
     mkdirSync(dir, { recursive: true })
     appendFileSync(path, `${JSON.stringify(line)}\n`, "utf8")
     if (firstOfDay) pruneIndexJournal(dir, at)
+    return undefined
   } catch (cause) {
-    if (failureSaid) return
-    failureSaid = true
-    process.stderr.write(
-      `gitomic: index write not journaled at ${path}: ${(cause as Error).message} (said once; the write proceeds)\n`,
-    )
+    return sayIndexJournalUnavailable(path, (cause as Error).message, write)
   }
 }
 
-/** Says once per process, on stderr, that the journal cannot be written for `repoRoot`; the write proceeds. */
-export function sayIndexJournalUnavailable(repoRoot: string, reason: string): void {
-  if (failureSaid) return
+/** Says once per process, on stderr, why `write` was not journaled for `target`; the write proceeds. */
+export function sayIndexJournalUnavailable(target: string, reason: string, write?: IndexWrite): string | undefined {
+  if (failureSaid) return undefined
   failureSaid = true
-  process.stderr.write(
-    `gitomic: index writes in ${repoRoot} not journaled: ${reason} (said once; the write proceeds)\n`,
-  )
+  const op = write === undefined ? "index-journal" : `${write.site}/${write.command}`
+  const warning = `WARN gitomic index-journal: index write not journaled at ${target} (${op}): ${reason}; replay evidence missing for checkout recovery; check journal path and permissions at ${target} (said once; the write proceeds)`
+  process.stderr.write(`${warning}\n`)
+  return warning
 }
 
 /** Removes day files older than INDEX_JOURNAL_KEEP_DAYS before `at`; returns the names removed. */
