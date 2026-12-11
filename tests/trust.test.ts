@@ -93,7 +93,10 @@ describe("gitomic trust — a repository's declared commands run only once their
     const blob = await declare()
     const before = await git(fixture.repo, "rev-parse", "main")
 
-    const result = await run(["write", path(), "-m", "untrusted", `a.md=${await file("a.md", "a\n")}`], shell)
+    const result = await run(
+      ["write", path(), "-m", "untrusted", "--create", "a.md", `a.md=${await file("a.md", "a\n")}`],
+      shell,
+    )
     expect(result.code).toBe(4)
     expect(result.stderr).toContain(`${CANDIDATE_CONFIG} ${blob} at ${before} is not trusted to run`)
     expect(result.stderr).toContain(`${TRUST_CONFIG} is unset`)
@@ -113,7 +116,10 @@ describe("gitomic trust — a repository's declared commands run only once their
     expect(trusted.stdout).toContain(`trusted: ${TRUST_CONFIG} = ${blob} (local git config)`)
     expect(await localTrust()).toBe(blob)
 
-    const landed = await run(["write", path(), "-m", "trusted", `a.md=${await file("a.md", "a\n")}`], shell)
+    const landed = await run(
+      ["write", path(), "-m", "trusted", "--create", "a.md", `a.md=${await file("a.md", "a\n")}`],
+      shell,
+    )
     expect(landed.code).toBe(0)
     expect(await checkRan()).toBe(true)
   })
@@ -123,12 +129,23 @@ describe("gitomic trust — a repository's declared commands run only once their
     await run(["trust", path()], shell)
     // The edit stands alone, and the trusted first declaration judges it, so it lands.
     const edited = await file("edited.conf", `[candidate]\n\tcheck = ${join(work, "check.sh")}\n\ttimeoutMs = 5000\n`)
-    expect((await run(["write", path(), "-m", "edit the gate", `${CANDIDATE_CONFIG}=${edited}`], shell)).code).toBe(0)
+    const beforeEdit = await git(fixture.repo, "rev-parse", "main")
+    expect(
+      (
+        await run(
+          ["write", path(), "--base", beforeEdit, "-m", "edit the gate", `${CANDIDATE_CONFIG}=${edited}`],
+          shell,
+        )
+      ).code,
+    ).toBe(0)
     const second = await git(fixture.repo, "rev-parse", `main:${CANDIDATE_CONFIG}`)
     expect(second).not.toBe(first)
     await rm(ran, { force: true })
 
-    const refused = await run(["write", path(), "-m", "after the edit", `a.md=${await file("a.md", "a\n")}`], shell)
+    const refused = await run(
+      ["write", path(), "-m", "after the edit", "--create", "a.md", `a.md=${await file("a.md", "a\n")}`],
+      shell,
+    )
     expect(refused.code).toBe(4)
     expect(refused.stderr).toContain(`${CANDIDATE_CONFIG} ${second} at`)
     expect(refused.stderr).toContain(`${TRUST_CONFIG} is ${first}`)
@@ -136,7 +153,10 @@ describe("gitomic trust — a repository's declared commands run only once their
 
     expect((await run(["trust", path()], shell)).code).toBe(0)
     expect(await localTrust()).toBe(second)
-    expect((await run(["write", path(), "-m", "retrusted", `a.md=${await file("a.md", "a\n")}`], shell)).code).toBe(0)
+    expect(
+      (await run(["write", path(), "-m", "retrusted", "--create", "a.md", `a.md=${await file("a.md", "a\n")}`], shell))
+        .code,
+    ).toBe(0)
     expect(await checkRan()).toBe(true)
   })
 
@@ -156,7 +176,15 @@ describe("gitomic trust — a repository's declared commands run only once their
   test("a URL address keeps its trust in the caller's global config, keyed by the URL; the path scope is separate", async () => {
     const blob = await declare()
     const address = url()
-    const refused = await run(["write", address, "-m", "untrusted", `a.md=${await file("a.md", "a\n")}`])
+    const refused = await run([
+      "write",
+      address,
+      "-m",
+      "untrusted",
+      "--create",
+      "a.md",
+      `a.md=${await file("a.md", "a\n")}`,
+    ])
     expect(refused.code).toBe(4)
     expect(refused.stderr).toContain(`run: gitomic trust '${address}'`)
     expect(await checkRan()).toBe(false)
@@ -168,10 +196,15 @@ describe("gitomic trust — a repository's declared commands run only once their
     expect(await git(fixture.repo, "config", "--file", join(work, "global-gitconfig"), "--get", key)).toBe(blob)
     expect(await localTrust()).toBe("")
 
-    expect((await run(["write", address, "-m", "trusted", `a.md=${await file("a.md", "a\n")}`])).code).toBe(0)
+    expect(
+      (await run(["write", address, "-m", "trusted", "--create", "a.md", `a.md=${await file("a.md", "a\n")}`])).code,
+    ).toBe(0)
     expect(await checkRan()).toBe(true)
     // The same repository addressed by path has its own, unset scope.
-    const byPath = await run(["write", path(), "-m", "by path", `b.md=${await file("b.md", "b\n")}`], shell)
+    const byPath = await run(
+      ["write", path(), "-m", "by path", "--create", "b.md", `b.md=${await file("b.md", "b\n")}`],
+      shell,
+    )
     expect(byPath.code).toBe(4)
     expect(byPath.stderr).toContain(`run: gitomic trust '${path()}'`)
   })

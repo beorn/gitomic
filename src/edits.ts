@@ -62,6 +62,34 @@ export type Edit =
   | { readonly kind: "mv"; readonly from: string; readonly to: string; readonly expect: Oid }
   | { readonly kind: "replace"; readonly path: string; readonly oldText: string; readonly newText: string }
 
+/**
+ * #gate:gitomic-whole-file-replace — raised when `replace` matches an entire
+ * multi-line file (including surrounding-whitespace-only differences) instead
+ * of a targeted hunk, protecting against silent state loss from stale
+ * whole-file drafts. Internal to gitomic's CLI exit mapping; library callers
+ * observe `TypeError` (matching `replace old text cannot be empty`).
+ */
+export class WholeFileReplaceError extends TypeError {
+  readonly path: string
+  readonly head: Oid
+
+  constructor(path: string, head: Oid) {
+    super(
+      `replace on ${path} spans the entire multi-line file at head ${head}; ` +
+        `pass only the changed block to 'replace', or use 'put --base <read-base>' (on a non-relative-only path)`,
+    )
+    this.path = path
+    this.head = head
+  }
+}
+
+/** Whether `oldText` spans the whole of a multi-line file (a disguised whole-file `put`). */
+function isWholeFileMultiLine(current: string, oldText: string): boolean {
+  const withoutFinalNewline = current.endsWith("\n") ? current.slice(0, -1) : current
+  if (!withoutFinalNewline.includes("\n")) return false
+  return oldText === current || oldText.trim() === current.trim()
+}
+
 /** Count all positions where `search` begins in `text`, including overlapping occurrences. */
 export function countOccurrences(text: string, search: string): number {
   if (search.length === 0) return 0
@@ -142,20 +170,21 @@ async function currentOid(map: GitMap, path: string, algorithm: "sha1" | "sha256
  */
 export async function applyEdits(map: GitMap, base: Oid, head: Oid, edits: readonly Edit[]): Promise<void> {
   const conf = await map.get(CANDIDATE_CONFIG)
+  let declaredRelativeOnly: ReadonlySet<string> = new Set()
   if (conf !== undefined) {
     const { relativeOnly } = parseEditsDeclaration(conf, head)
     if (relativeOnly.length > 0) {
-      const declared = new Set(relativeOnly)
+      declaredRelativeOnly = new Set(relativeOnly)
       for (const edit of edits) {
         if (edit.kind === "put" || edit.kind === "put-bytes" || edit.kind === "rm") {
-          if (declared.has(edit.path)) {
+          if (declaredRelativeOnly.has(edit.path)) {
             throw new RelativeOnlyEditRefused(edit.path, edit.kind, head)
           }
         } else if (edit.kind === "mv") {
-          if (declared.has(edit.to)) {
+          if (declaredRelativeOnly.has(edit.to)) {
             throw new RelativeOnlyEditRefused(edit.to, edit.kind, head)
           }
-          if (declared.has(edit.from)) {
+          if (declaredRelativeOnly.has(edit.from)) {
             throw new RelativeOnlyEditRefused(edit.from, edit.kind, head)
           }
         }
@@ -297,6 +326,12 @@ export async function applyEdits(map: GitMap, base: Oid, head: Oid, edits: reado
             base,
             head,
           )
+        }
+        if (isWholeFileMultiLine(current, edit.oldText)) {
+          if (declaredRelativeOnly.has(edit.path)) {
+            throw new RelativeOnlyEditRefused(edit.path, "replace", head)
+          }
+          throw new WholeFileReplaceError(edit.path, head)
         }
         map.set(
           edit.path,

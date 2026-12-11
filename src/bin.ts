@@ -47,6 +47,7 @@ import {
   type Trailer,
 } from "./index.ts"
 import { putPrecondition, readTextFile } from "./checkout-edits.ts"
+import { WholeFileReplaceError } from "./edits.ts"
 import { inKeptSession } from "./shell.ts"
 import { decodeUtf8 } from "./utf8.ts"
 import { invalidTreePathReason, isPublicPath } from "./path.ts"
@@ -84,26 +85,14 @@ import { invalidTreePathReason, isPublicPath } from "./path.ts"
  *
  * Write verbs (open + apply, one commit per invocation). Every `--expect`
  * or clause anchor is the git BLOB oid `ls`/a prior write's own commit
- * reports, never a raw hash of the file's bytes:
- * - `write <addr> -m <message> [--writer <label>] [--json] [--expect <path>=<oid>]...
- *   [--create <path>]... <path>=<file>...` — one `put` edit per
- *   `<path>=<file>` pair, `<file>` read from the local filesystem (`-` reads
- *   stdin). Each path's precondition: `--expect <path>=<oid>` uses that oid;
- *   `--create <path>` is a STRICT create (refuses if the path already
- *   exists); otherwise the CLI auto-reads the path's own current oid the
- *   moment the command starts and uses THAT as the precondition — present
- *   means "replace exactly this", absent means a create, the same rule
- *   `rm`/`mv` use below. `--expect` and `--create` on the same path is a
- *   usage error (contradictory preconditions), never a silent pick.
- * - `rm <addr> -m <message> [--writer <label>] [--json] [--expect <path>=<oid>]... <path>...`
- *   — one `rm` edit per path. A path with no matching `--expect` reads its OWN
- *   current oid the moment the command starts and uses that as the
- *   precondition — still race-safe, because `apply`'s CAS replay re-checks
- *   that same precondition against whatever tree the commit actually attempts.
- * - `mv <addr> -m <message> [--writer <label>] [--json] <from> <to>` — one `mv` edit;
- *   the source's current oid is read the same way `rm`'s default is, and the
- *   destination must be absent (the library's own `mv` precondition — no flag
- *   for it).
+ * reports, never a raw hash of the file's bytes. `put`, `put-bytes`, `rm`,
+ * and `mv` MUST carry an explicit anchor (`--base <oid>`, `--expect`, or
+ * `--create` for `put`/`put-bytes`) so an unanchored write can never silently
+ * overwrite intervening commits at the live tip:
+ * - `write <addr> -m <message> [--base <oid>] [--writer <label>] [--json] [--expect <path>=<oid>]...
+ *   [--create <path>]... <path>=<file>...` — one `put` edit per `<path>=<file>` pair.
+ * - `rm <addr> -m <message> [--base <oid>] [--writer <label>] [--json] [--expect <path>=<oid>]... <path>...`
+ * - `mv <addr> -m <message> [--base <oid>] [--expect <oid>] [--writer <label>] [--json] <from> <to>`
  * - `apply <addr> -m <message> [--writer <label>] [--base <oid>] [--json] <clause>...`
  *   — the general multi-edit verb: one `Edit` per clause, built in the order
  *   given and landed as ONE all-or-nothing commit (the first clause whose
@@ -112,25 +101,16 @@ import { invalidTreePathReason, isPublicPath } from "./path.ts"
  *     - `put <path> <file> [--expect <oid> | --create]`
  *     - `put-bytes <path> <file> [--expect <oid> | --create]`
  *     - `append <path> <file>` (the target must already exist)
- *     - `replace <path> <old-file> <new-file>`
+ *     - `replace <path> <old-file> <new-file>` (targeted hunk; whole-file replace on a multi-line file refuses with exit 2)
  *     - `rm <path> [--expect <oid>]`
  *     - `mv <from> <to> [--expect <oid>]`
  *   `<file>` is read from the local filesystem, or stdin for `-`. `put`,
- *   `rm` and `mv` without `--expect` (and `put` without `--create`)
- *   auto-read their path's current oid at `--base` (default: the current
- *   head) — the same rule `write` uses above; `put --create` is a strict
- *   create; `append` carries no `--expect` anchor but requires its target to
- *   already exist at the attempted tree — an absent path is refused, never
- *   created; `replace` replaces exactly one occurrence of `<old-file>`'s text
- *   with `<new-file>`'s text. Clause ORDER is apply order against the SAME
- *   attempted tree, so a later clause can depend on an earlier one: `rm to.md`
- *   then `mv from.md to.md` frees `to.md` for the move inside one commit,
- *   while the reverse order refuses on `destination-absent`. A PATH spelled like
- *   a clause keyword (`put`/`append`/`rm`/`mv`/`replace`) is named by prefixing
- *   it `./` — git's own "this is a path" form, which a gitomic tree path never
- *   begins with, so the `./` is an unambiguous escape and is stripped. A FILE
- *   argument spelled like a keyword is written `./rm` too, a normal relative
- *   path read straight from disk.
+ *   `put-bytes`, `rm`, and `mv` require `--base <oid>`, `--expect <oid>`, or
+ *   (for `put`/`put-bytes`) `--create`; `append` requires its target to exist;
+ *   `replace` replaces one unique targeted hunk (`oldText` spanning the whole
+ *   of a multi-line file refuses with exit 2). Clause ORDER is apply order
+ *   against the SAME attempted tree (`rm to.md` then `mv from.md to.md` frees
+ *   `to.md`). A PATH spelled like a clause keyword is escaped `./name`.
  *
  * Every write verb prints the landed commit oid to stdout on success — or,
  * with `--json`, a one-line `{"oid":<oid>,"retries":<n>}` receipt of the oid
@@ -320,9 +300,9 @@ const VERB_USAGE: Record<(typeof VERBS)[number], string> = {
   diff: "gitomic diff <repo>#<ref> --base <oid> [glob] [--at <oid>] [--json]",
   origin: "gitomic origin --repo <path>",
   write:
-    "gitomic write <repo>#<ref> -m <message> [--expect <path=oid>] [--create <path>] [--writer <seat>] [--author <actor>] [--trailer <text>] [--checkout <path>] [--json] <path>=<file>...",
-  rm: "gitomic rm <repo>#<ref> -m <message> <path>... [--expect <path=oid>] [--writer <seat>] [--author <actor>] [--trailer <text>] [--json]",
-  mv: "gitomic mv <repo>#<ref> -m <message> <from> <to> [--writer <seat>] [--author <actor>] [--trailer <text>] [--json]",
+    "gitomic write <repo>#<ref> -m <message> [--base <oid>] [--expect <path=oid>] [--create <path>] [--writer <seat>] [--author <actor>] [--trailer <text>] [--checkout <path>] [--json] <path>=<file>...",
+  rm: "gitomic rm <repo>#<ref> -m <message> <path>... [--base <oid>] [--expect <path=oid>] [--writer <seat>] [--author <actor>] [--trailer <text>] [--json]",
+  mv: "gitomic mv <repo>#<ref> -m <message> <from> <to> [--base <oid>] [--expect <oid>] [--writer <seat>] [--author <actor>] [--trailer <text>] [--json]",
   apply:
     "gitomic apply <repo>#<ref> -m <message> [--base <oid>] [--writer <seat>] [--author <actor>] [--trailer <text>] [--checkout <path>] [--lock-timeout <ms>] [--json] <clause>...\n  clauses: put <path> <file> [--expect <oid> | --create] | put-bytes <path> <file> [--expect <oid> | --create] | append <path> <file> | replace <path> <old-file> <new-file> | rm <path> [--expect <oid>] | mv <from> <to> [--expect <oid>]",
   project: "gitomic project <path> [--remote <name>] [--ref <ref>] [--timeout <ms>] [--lock-timeout <ms>]",
@@ -785,6 +765,7 @@ async function runWrite(
 ): Promise<number> {
   const { positionals, flags, repeated } = extractFlags(args, {
     "-m": "repeated",
+    "--base": "value",
     "--writer": "value",
     "--expect": "repeated",
     "--create": "repeated",
@@ -796,6 +777,7 @@ async function runWrite(
   const attribution = parseAttribution(optionalStringFlag(flags, "--author"), repeated.get("--trailer") ?? [])
   const address = requirePositional(positionals, 0, "<address>")
   const message = requireMessageFlag(repeated)
+  const explicitBase = optionalStringFlag(flags, "--base")
   const writer = optionalStringFlag(flags, "--writer")
   const checkoutPath = optionalStringFlag(flags, "--checkout")
   const expectedDirtyPaths = checkoutPath !== undefined ? worktreeDirtyPaths(checkoutPath) : []
@@ -806,11 +788,15 @@ async function runWrite(
   assertTargetsKnown("--expect", expect.keys(), knownPaths, "written")
   assertTargetsKnown("--create", create, knownPaths, "written")
   for (const path of create) assertNotContradictoryPrecondition(path, expect.has(path), true)
+  for (const { path } of pairs) {
+    assertExplicitAnchor("write", path, explicitBase, expect.has(path), true, create.has(path))
+  }
 
   using repository = await openAddressFor(address, source)
   const store = await open({ ...repository, ...(writer === undefined ? {} : { writer }) })
-  const base = await store.head()
-  await refuseCheckoutOfPublishedRepository(repository, store, base)
+  const head = await store.head()
+  await refuseCheckoutOfPublishedRepository(repository, store, head)
+  const base = explicitBase ?? head
   const snapshot = store.at(base)
   const edits: Edit[] = []
   for (const { path, file } of pairs) {
@@ -827,7 +813,7 @@ async function runWrite(
       checkoutPath,
       committed.oid,
       repository,
-      base,
+      head,
       expectedDirtyPaths,
       stderr,
     )
@@ -839,6 +825,7 @@ async function runWrite(
 async function runRm(args: string[], stdout: CliWriter, stderr: CliWriter, source: AddressSource): Promise<number> {
   const { positionals, flags, repeated } = extractFlags(args, {
     "-m": "repeated",
+    "--base": "value",
     "--writer": "value",
     "--expect": "repeated",
     "--author": "value",
@@ -848,6 +835,7 @@ async function runRm(args: string[], stdout: CliWriter, stderr: CliWriter, sourc
   const attribution = parseAttribution(optionalStringFlag(flags, "--author"), repeated.get("--trailer") ?? [])
   const address = requirePositional(positionals, 0, "<address>")
   const message = requireMessageFlag(repeated)
+  const explicitBase = optionalStringFlag(flags, "--base")
   const writer = optionalStringFlag(flags, "--writer")
   const paths = positionals.slice(1)
   if (paths.length === 0) throw new UsageError("rm requires at least one <path>")
@@ -858,11 +846,15 @@ async function runRm(args: string[], stdout: CliWriter, stderr: CliWriter, sourc
   }
   const expect = parseExpectPairs(repeated.get("--expect") ?? [])
   assertTargetsKnown("--expect", expect.keys(), seen, "removed")
+  for (const path of paths) {
+    assertExplicitAnchor("rm", path, explicitBase, expect.has(path), false)
+  }
 
   using repository = await openAddressFor(address, source)
   const store = await open({ ...repository, ...(writer === undefined ? {} : { writer }) })
-  const base = await store.head()
-  await refuseCheckoutOfPublishedRepository(repository, store, base)
+  const head = await store.head()
+  await refuseCheckoutOfPublishedRepository(repository, store, head)
+  const base = explicitBase ?? head
   const snapshot = store.at(base)
   const edits: Edit[] = []
   for (const path of paths) {
@@ -878,6 +870,8 @@ async function runRm(args: string[], stdout: CliWriter, stderr: CliWriter, sourc
 async function runMv(args: string[], stdout: CliWriter, stderr: CliWriter, source: AddressSource): Promise<number> {
   const { positionals, flags, repeated } = extractFlags(args, {
     "-m": "repeated",
+    "--base": "value",
+    "--expect": "value",
     "--writer": "value",
     "--author": "value",
     "--trailer": "repeated",
@@ -888,14 +882,18 @@ async function runMv(args: string[], stdout: CliWriter, stderr: CliWriter, sourc
   const from = requirePositional(positionals, 1, "<from>")
   const to = requirePositional(positionals, 2, "<to>")
   const message = requireMessageFlag(repeated)
+  const explicitBase = optionalStringFlag(flags, "--base")
+  const explicitExpect = optionalStringFlag(flags, "--expect")
   const writer = optionalStringFlag(flags, "--writer")
+  assertExplicitAnchor("mv", from, explicitBase, explicitExpect !== undefined, false)
 
   using repository = await openAddressFor(address, source)
   const store = await open({ ...repository, ...(writer === undefined ? {} : { writer }) })
-  const base = await store.head()
-  await refuseCheckoutOfPublishedRepository(repository, store, base)
+  const head = await store.head()
+  await refuseCheckoutOfPublishedRepository(repository, store, head)
+  const base = explicitBase ?? head
   const snapshot = store.at(base)
-  const expect = await snapshot.oid(from)
+  const expect = await removalPrecondition(from, explicitExpect, snapshot)
   if (expect === undefined) throw new Error(`source path not found: ${JSON.stringify(from)} at ${address}`)
   const committed = await apply(
     store,
@@ -983,8 +981,9 @@ async function runApply(
 
   using repository = await openAddressFor(address, source)
   const store = await open({ ...repository, ...(writer === undefined ? {} : { writer }) })
-  const startBase = base ?? (await store.head())
-  await refuseCheckoutOfPublishedRepository(repository, store, startBase)
+  const head = await store.head()
+  await refuseCheckoutOfPublishedRepository(repository, store, head)
+  const startBase = base ?? head
   const snapshot = store.at(startBase)
   let stdinClaimed = false
   const claimStdin = async (): Promise<string> => {
@@ -997,7 +996,7 @@ async function runApply(
 
   const edits: Edit[] = []
   for (const clause of splitClauses(queue)) {
-    edits.push(await parseClause(clause, snapshot, claimStdin, address))
+    edits.push(await parseClause(clause, snapshot, claimStdin, address, base))
   }
   const committed = await apply(store, startBase, edits, message, await writeOptions(attribution, repository, stderr))
   await noticeMintedPrefixes(snapshot, writtenPaths(edits), stderr)
@@ -1007,7 +1006,7 @@ async function runApply(
       checkoutPath,
       committed.oid,
       repository,
-      startBase,
+      head,
       expectedDirtyPaths,
       stderr,
     )
@@ -1062,22 +1061,23 @@ async function parseClause(
   snapshot: Snapshot,
   claimStdin: () => Promise<string>,
   address: string,
+  explicitBase: Oid | undefined,
 ): Promise<Edit> {
   const keyword = tokens.at(0)
   const rest = tokens.slice(1)
   switch (keyword) {
     case "put":
-      return parsePutClause(rest, snapshot, claimStdin)
+      return parsePutClause(rest, snapshot, claimStdin, explicitBase)
     case "put-bytes":
-      return parsePutBytesClause(rest, snapshot)
+      return parsePutBytesClause(rest, snapshot, explicitBase)
     case "append":
       return parseAppendClause(rest, claimStdin)
     case "replace":
       return parseReplaceClause(rest, claimStdin)
     case "rm":
-      return parseRmClause(rest, snapshot, address)
+      return parseRmClause(rest, snapshot, address, explicitBase)
     case "mv":
-      return parseMvClause(rest, snapshot, address)
+      return parseMvClause(rest, snapshot, address, explicitBase)
     default:
       // Unreachable: splitClauses only ever starts a group with one of these keywords.
       throw new UsageError(
@@ -1103,6 +1103,7 @@ async function parsePutClause(
   tokens: readonly string[],
   snapshot: Snapshot,
   claimStdin: () => Promise<string>,
+  explicitBase: Oid | undefined,
 ): Promise<Edit> {
   const { positionals, flags } = extractFlags(tokens, { "--expect": "value", "--create": "boolean" })
   assertNoExtraPositionals(positionals, 2, "put <path> <file>")
@@ -1111,12 +1112,17 @@ async function parsePutClause(
   const expectFlag = optionalStringFlag(flags, "--expect")
   const createFlag = flags.get("--create") === true
   assertNotContradictoryPrecondition(path, expectFlag !== undefined, createFlag)
+  assertExplicitAnchor("apply: put", path, explicitBase, expectFlag !== undefined, true, createFlag)
   const content = file === "-" ? await claimStdin() : await readTextFile(file)
   const anchor = await putPrecondition(path, expectFlag, createFlag, snapshot)
   return { kind: "put", path, content, expect: anchor }
 }
 
-async function parsePutBytesClause(tokens: readonly string[], snapshot: Snapshot): Promise<Edit> {
+async function parsePutBytesClause(
+  tokens: readonly string[],
+  snapshot: Snapshot,
+  explicitBase: Oid | undefined,
+): Promise<Edit> {
   const { positionals, flags } = extractFlags(tokens, { "--expect": "value", "--create": "boolean" })
   assertNoExtraPositionals(positionals, 2, "put-bytes <path> <file>")
   const path = clausePath(requirePositional(positionals, 0, "put-bytes <path>"))
@@ -1125,6 +1131,7 @@ async function parsePutBytesClause(tokens: readonly string[], snapshot: Snapshot
   const expectFlag = optionalStringFlag(flags, "--expect")
   const createFlag = flags.get("--create") === true
   assertNotContradictoryPrecondition(path, expectFlag !== undefined, createFlag)
+  assertExplicitAnchor("apply: put-bytes", path, explicitBase, expectFlag !== undefined, true, createFlag)
   const content = await readFile(file)
   const anchor = await putPrecondition(path, expectFlag, createFlag, snapshot)
   return { kind: "put-bytes", path, content, expect: anchor }
@@ -1160,21 +1167,35 @@ async function parseReplaceClause(tokens: readonly string[], claimStdin: () => P
   return { kind: "replace", path, oldText, newText }
 }
 
-async function parseRmClause(tokens: readonly string[], snapshot: Snapshot, address: string): Promise<Edit> {
+async function parseRmClause(
+  tokens: readonly string[],
+  snapshot: Snapshot,
+  address: string,
+  explicitBase: Oid | undefined,
+): Promise<Edit> {
   const { positionals, flags } = extractFlags(tokens, { "--expect": "value" })
   assertNoExtraPositionals(positionals, 1, "rm <path>")
   const path = clausePath(requirePositional(positionals, 0, "rm <path>"))
-  const anchor = await removalPrecondition(path, optionalStringFlag(flags, "--expect"), snapshot)
+  const expectFlag = optionalStringFlag(flags, "--expect")
+  assertExplicitAnchor("apply: rm", path, explicitBase, expectFlag !== undefined, false)
+  const anchor = await removalPrecondition(path, expectFlag, snapshot)
   if (anchor === undefined) throw new Error(`path not found, cannot remove: ${JSON.stringify(path)} at ${address}`)
   return { kind: "rm", path, expect: anchor }
 }
 
-async function parseMvClause(tokens: readonly string[], snapshot: Snapshot, address: string): Promise<Edit> {
+async function parseMvClause(
+  tokens: readonly string[],
+  snapshot: Snapshot,
+  address: string,
+  explicitBase: Oid | undefined,
+): Promise<Edit> {
   const { positionals, flags } = extractFlags(tokens, { "--expect": "value" })
   assertNoExtraPositionals(positionals, 2, "mv <from> <to>")
   const from = clausePath(requirePositional(positionals, 0, "mv <from>"))
   const to = clausePath(requirePositional(positionals, 1, "mv <from> <to>"))
-  const anchor = await removalPrecondition(from, optionalStringFlag(flags, "--expect"), snapshot)
+  const expectFlag = optionalStringFlag(flags, "--expect")
+  assertExplicitAnchor("apply: mv", from, explicitBase, expectFlag !== undefined, false)
+  const anchor = await removalPrecondition(from, expectFlag, snapshot)
   if (anchor === undefined) throw new Error(`source path not found: ${JSON.stringify(from)} at ${address}`)
   return { kind: "mv", from, to, expect: anchor }
 }
@@ -1253,6 +1274,32 @@ function parseUniquePaths(flag: string, raw: readonly string[]): ReadonlySet<str
 /** A path cannot claim both "must already hold this oid" (`--expect`) and "must be strictly absent" (`--create`). */
 function assertNotContradictoryPrecondition(path: string, hasExpect: boolean, hasCreate: boolean): void {
   if (hasExpect && hasCreate) throw new UsageError(`--create and --expect both given for the same path: ${path}`)
+}
+
+/**
+ * #gate:gitomic-explicit-anchor — require an explicit anchor (`--base`, `--expect`, or
+ * `--create` where creation is valid) on every absolute write clause and standalone
+ * `write`/`rm`/`mv` target so an unanchored write never silently overwrites intervening
+ * commits at the live tip.
+ */
+function assertExplicitAnchor(
+  verb: string,
+  path: string,
+  explicitBase: Oid | undefined,
+  hasExpect: boolean,
+  allowCreate: boolean,
+  hasCreate = false,
+): void {
+  if (explicitBase !== undefined || hasExpect || (allowCreate && hasCreate)) return
+  const expectShape = verb === "write" || verb === "rm" ? `${path}=<oid>` : "<oid>"
+  const createShape = verb === "write" ? `--create ${path}` : "--create"
+  const anchor = allowCreate
+    ? `--base <oid>, --expect ${expectShape}, or ${createShape}`
+    : `--base <oid> or --expect ${expectShape}`
+  const effect = allowCreate ? "overwrite" : "act on"
+  throw new UsageError(
+    `${verb}: ${path} requires ${anchor} (without an explicit anchor, ${verb} would ${effect} intervening commits at the live tip)`,
+  )
 }
 
 /**
@@ -1860,7 +1907,7 @@ function describeFailure(error: unknown): string {
 }
 
 function reportError(error: unknown, stderr: CliWriter): number {
-  if (error instanceof UsageError) {
+  if (error instanceof UsageError || error instanceof WholeFileReplaceError) {
     stderr.write(`gitomic: ${error.message}\n`)
     return USAGE_ERROR
   }

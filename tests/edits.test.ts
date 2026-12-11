@@ -460,4 +460,67 @@ describe("replace edit and relative-only door (26683)", () => {
     )
     expect(await store.at(appended.oid).get("protected.md")).toBe("edited line\nsecond line\n")
   })
+
+  test("refuses whole-file replace on a multi-line file so a stale whole-file draft cannot clobber a concurrent edit", async () => {
+    const store = await createStore("whole-file-replace-refused")
+    const base = await store.head()
+    const initial = "section-a: original\nsection-b: original\n"
+    const seeded = await apply(
+      store,
+      base,
+      [{ kind: "put", path: "hh.hab.tsx", content: initial, expect: null }],
+      "seed",
+    )
+    // Concurrent writer updates section-a.
+    const concurrent = await apply(
+      store,
+      seeded.oid,
+      [{ kind: "replace", path: "hh.hab.tsx", oldText: "section-a: original\n", newText: "section-a: updated\n" }],
+      "update section-a",
+    )
+    const tipText = (await store.at(concurrent.oid).get("hh.hab.tsx"))!
+    // Writer who drafted section-b from `initial` tries whole-file replace with `oldText = tipText`:
+    const staleDraft = "section-a: original\nsection-b: edited\n"
+    await expect(
+      apply(
+        store,
+        concurrent.oid,
+        [{ kind: "replace", path: "hh.hab.tsx", oldText: tipText, newText: staleDraft }],
+        "whole-file replace",
+      ),
+    ).rejects.toThrow(TypeError)
+    // Concurrent edit is preserved untouched.
+    expect(await store.at(await store.head()).get("hh.hab.tsx")).toBe("section-a: updated\nsection-b: original\n")
+
+    // Narrow-hunk replace cleanly preserves section-a's concurrent update.
+    const narrow = await apply(
+      store,
+      seeded.oid,
+      [{ kind: "replace", path: "hh.hab.tsx", oldText: "section-b: original\n", newText: "section-b: edited\n" }],
+      "narrow-hunk replace",
+    )
+    expect(await store.at(narrow.oid).get("hh.hab.tsx")).toBe("section-a: updated\nsection-b: edited\n")
+  })
+
+  test("relative-only door refuses whole-file replace on a multi-line protected path with RelativeOnlyEditRefused", async () => {
+    const store = await createStore("relative-only-whole-file-replace")
+    const base = await store.head()
+    const setup = await apply(
+      store,
+      base,
+      [
+        { kind: "put", path: CANDIDATE_CONFIG, content: "[edits]\nrelative-only = protected.md\n", expect: null },
+        { kind: "put", path: "protected.md", content: "line 1\nline 2\n", expect: null },
+      ],
+      "setup",
+    )
+    await expect(
+      apply(
+        store,
+        setup.oid,
+        [{ kind: "replace", path: "protected.md", oldText: "line 1\nline 2\n", newText: "line 1\nline 2 edited\n" }],
+        "whole-file replace on relative-only",
+      ),
+    ).rejects.toThrow(RelativeOnlyEditRefused)
+  })
 })

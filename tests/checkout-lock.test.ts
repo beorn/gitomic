@@ -142,6 +142,8 @@ describe("the checkout lock", () => {
     const result = gitomic([
       "apply",
       `${bare}#main`,
+      "--base",
+      before,
       "-m",
       "busy",
       "--checkout",
@@ -232,8 +234,24 @@ describe("the checkout lock", () => {
       const content = join(root, "content.md")
       writeFileSync(content, "# node write\n")
       chunks.length = 0
+      const initialHead = git(bare, "rev-parse", "refs/heads/main")
       expect(
-        await main(["apply", `${bare}#main`, "-m", "node", "--checkout", checkout, "put", "tracked.md", content], io),
+        await main(
+          [
+            "apply",
+            `${bare}#main`,
+            "--base",
+            initialHead,
+            "-m",
+            "node",
+            "--checkout",
+            checkout,
+            "put",
+            "tracked.md",
+            content,
+          ],
+          io,
+        ),
       ).toBe(0)
       expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# node write\n")
       expect(git(checkout, "rev-parse", "HEAD")).toBe(git(bare, "rev-parse", "refs/heads/main"))
@@ -247,6 +265,8 @@ describe("the checkout lock", () => {
           [
             "apply",
             `${bare}#main`,
+            "--base",
+            before,
             "-m",
             "busy node",
             "--checkout",

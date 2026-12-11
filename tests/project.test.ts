@@ -2327,9 +2327,12 @@ describe("gitomic project and checkout synchronization", () => {
       const file = join(tmpdir(), `apply-stale-${Date.now()}.txt`)
       writeFileSync(file, "# written through apply --checkout\n")
 
+      const base = git(bare, "rev-parse", "refs/heads/main")
       const result = await runCli([
         "apply",
         `${bare}#main`,
+        "--base",
+        base,
         "-m",
         "over a stale index",
         "--checkout",
@@ -2466,6 +2469,8 @@ describe("gitomic project and checkout synchronization", () => {
       const result = await runCli([
         "apply",
         `${bare}#main`,
+        "--base",
+        tipBefore,
         "-m",
         "commit from apply",
         "--checkout",
@@ -2494,9 +2499,12 @@ describe("gitomic project and checkout synchronization", () => {
       const tempFile = join(tmpdir(), `apply-local-${Date.now()}.txt`)
       writeFileSync(tempFile, "# written directly to local repo\n")
 
+      const base = git(checkout, "rev-parse", "HEAD")
       const result = await runCli([
         "apply",
         `${checkout}#main`,
+        "--base",
+        base,
         "-m",
         "commit from local apply",
         "--checkout",
@@ -2522,9 +2530,12 @@ describe("gitomic project and checkout synchronization", () => {
       const tempFile = join(tmpdir(), `apply-json-${Date.now()}.txt`)
       writeFileSync(tempFile, "# json projection test\n")
 
+      const base = git(checkout, "rev-parse", "HEAD")
       const result = await runCli([
         "apply",
         `${checkout}#main`,
+        "--base",
+        base,
         "-m",
         "commit with json receipt",
         "--checkout",
@@ -2554,9 +2565,12 @@ describe("gitomic project and checkout synchronization", () => {
       const tempFile = join(tmpdir(), `apply-fail-${Date.now()}.txt`)
       writeFileSync(tempFile, "# write that collides\n")
 
+      const base = git(checkout, "rev-parse", "HEAD")
       const result = await runCli([
         "apply",
         `${checkout}#main`,
+        "--base",
+        base,
         "-m",
         "colliding write",
         "--checkout",
@@ -2592,9 +2606,12 @@ describe("gitomic project and checkout synchronization", () => {
       const content = join(root, "inspection.txt")
       writeFileSync(content, "# committed before projection\n")
 
+      const base = git(bare, "rev-parse", "refs/heads/main")
       const result = await runCli([
         "apply",
         `${bare}#main`,
+        "--base",
+        base,
         "-m",
         "inspection failure",
         "--checkout",
@@ -2632,6 +2649,8 @@ describe("gitomic project and checkout synchronization", () => {
       const result = await runCli([
         "apply",
         `${bare}#main`,
+        "--base",
+        before,
         "-m",
         "lock unresolvable",
         "--checkout",
@@ -3094,6 +3113,7 @@ describe("gitomic project and checkout synchronization", () => {
         "put",
         "fresh.md",
         tempFile,
+        "--create",
       ])
 
       rmSync(tempFile, { force: true })

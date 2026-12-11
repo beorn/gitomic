@@ -47,10 +47,13 @@ try {
   }
   const content = join(root, "content.md")
   writeFileSync(content, "# Node projection\n")
+  const base = git(["-C", bare, "rev-parse", "refs/heads/main"])
   const applied = run(process.execPath, [
     bin,
     "apply",
     `${bare}#main`,
+    "--base",
+    base,
     "-m",
     "node smoke",
     "--checkout",
