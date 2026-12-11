@@ -85,7 +85,7 @@ async function fileWith(name: string, content: string): Promise<string> {
   return path
 }
 
-/** Convenience: `write` one path=content pair via a freshly written temp file. */
+/** Convenience: `write` one path=content pair via a freshly written temp file, anchored at `--base` when no precondition flag is passed. */
 async function writeOne(
   backend: GitomicBackend,
   path: string,
@@ -93,7 +93,9 @@ async function writeOne(
   extra: string[] = [],
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const file = await fileWith(path.replaceAll("/", "_"), content)
-  return run(backend, ["write", ADDRESS, "-m", `write ${path}`, ...extra, `${path}=${file}`])
+  const hasAnchor = extra.includes("--base") || extra.includes("--expect") || extra.includes("--create")
+  const anchor = hasAnchor ? [] : ["--base", await backend.head("repo", "refs/heads/main")]
+  return run(backend, ["write", ADDRESS, "-m", `write ${path}`, ...anchor, ...extra, `${path}=${file}`])
 }
 
 describe("gitomic CLI — remote opening", () => {
@@ -112,7 +114,16 @@ describe("gitomic CLI — remote opening", () => {
           env: { ...process.env, TMPDIR: scratch, GIT_TERMINAL_PROMPT: "0" },
           encoding: "utf8",
         })
-      const write = await invoke(["write", address, "-m", "URL write", "--json", `note.md=${file}`])
+      const write = await invoke([
+        "write",
+        address,
+        "-m",
+        "URL write",
+        "--create",
+        "note.md",
+        "--json",
+        `note.md=${file}`,
+      ])
       expect(write.stderr).toBe("")
       expect(JSON.parse(write.stdout)).toMatchObject({ oid: await git(fixture.repo, "rev-parse", "main"), retries: 0 })
       expect(await invoke(["read", address, "note.md"])).toMatchObject({ stdout: "from a URL\n", stderr: "" })
@@ -267,7 +278,10 @@ describe("gitomic CLI — the kept copy per URL (--cache-dir, GITOMIC_CACHE_DIR)
   }
 
   async function put(path: string, content: string, env: Record<string, string>, extra: string[] = []) {
-    return invoke(["apply", `${url}#main`, ...extra, "-m", path, "put", path, await fileWith(path, content)], env)
+    return invoke(
+      ["apply", `${url}#main`, ...extra, "-m", path, "put", path, await fileWith(path, content), "--create"],
+      env,
+    )
   }
 
   test("with GITOMIC_CACHE_DIR, an apply clones into the kept dir, never a temporary one, and later ones clone nothing", async () => {
@@ -996,7 +1010,7 @@ describe("gitomic CLI — history reads", () => {
 })
 
 describe("gitomic CLI — write", () => {
-  test("a path with no --expect creates it, and prints the landed commit oid", async () => {
+  test("a path with --base creates it, and prints the landed commit oid", async () => {
     const backend = createMemBackend()
 
     const result = await writeOne(backend, "a.md", "one\n")
@@ -1008,7 +1022,7 @@ describe("gitomic CLI — write", () => {
     expect(read.stdout).toBe("one\n")
   })
 
-  test("a present path with no --expect/--create auto-reads its current oid and replaces it", async () => {
+  test("a present path with --base anchors on that base and replaces it", async () => {
     const backend = createMemBackend()
     await writeOne(backend, "a.md", "one\n")
 
@@ -1060,7 +1074,18 @@ describe("gitomic CLI — write", () => {
     const fileA = await fileWith("a.md", "a\n")
     const fileB = await fileWith("dir_b.md", "b\n")
 
-    const result = await run(backend, ["write", ADDRESS, "-m", "two files", `a.md=${fileA}`, `dir/b.md=${fileB}`])
+    const result = await run(backend, [
+      "write",
+      ADDRESS,
+      "-m",
+      "two files",
+      "--create",
+      "a.md",
+      "--create",
+      "dir/b.md",
+      `a.md=${fileA}`,
+      `dir/b.md=${fileB}`,
+    ])
     expect(result.code).toBe(0)
 
     expect((await run(backend, ["read", ADDRESS, "a.md"])).stdout).toBe("a\n")
@@ -1074,7 +1099,7 @@ describe("gitomic CLI — write", () => {
     async function* stdinOf(): AsyncGenerator<string> {
       yield "from stdin\n"
     }
-    const code = await main(["write", ADDRESS, "-m", "from stdin", "a.md=-"], {
+    const code = await main(["write", ADDRESS, "-m", "from stdin", "--create", "a.md", "a.md=-"], {
       backend,
       stdin: stdinOf(),
       stdout,
@@ -1111,7 +1136,17 @@ describe("gitomic CLI — write", () => {
   test("two -m values join as paragraphs, as git joins them (29417)", async () => {
     const backend = createMemBackend()
     const file = await fileWith("a.md", "one\n")
-    const result = await run(backend, ["write", ADDRESS, "-m", "subject line", "-m", "body paragraph", `a.md=${file}`])
+    const result = await run(backend, [
+      "write",
+      ADDRESS,
+      "-m",
+      "subject line",
+      "-m",
+      "body paragraph",
+      "--create",
+      "a.md",
+      `a.md=${file}`,
+    ])
     expect(result.code).toBe(0)
     const commit = await backend.readCommit("repo", result.stdout.trim())
     expect(commit.message).toMatch(/^gitomic: subject line\n\nbody paragraph\n/u)
@@ -1162,6 +1197,8 @@ describe("gitomic CLI — write", () => {
       ADDRESS,
       "-m",
       "missing file",
+      "--create",
+      "a.md",
       `a.md=${join(workdir, "does-not-exist.md")}`,
     ])
     expect(result.code).toBe(1)
@@ -1172,9 +1209,19 @@ describe("gitomic CLI — write", () => {
 describe("gitomic CLI — rm", () => {
   test("two -m values join as paragraphs, as git joins them (29417)", async () => {
     const backend = createMemBackend()
-    await writeOne(backend, "a.md", "one\n")
+    const seeded = await writeOne(backend, "a.md", "one\n")
 
-    const result = await run(backend, ["rm", ADDRESS, "-m", "subject line", "-m", "body paragraph", "a.md"])
+    const result = await run(backend, [
+      "rm",
+      ADDRESS,
+      "--base",
+      seeded.stdout.trim(),
+      "-m",
+      "subject line",
+      "-m",
+      "body paragraph",
+      "a.md",
+    ])
     expect(result.code).toBe(0)
     const commit = await backend.readCommit("repo", result.stdout.trim())
     expect(commit.message).toMatch(/^gitomic: subject line\n\nbody paragraph\n/u)
@@ -1189,11 +1236,11 @@ describe("gitomic CLI — rm", () => {
     expect((await run(backend, ["read", ADDRESS, "a.md"])).code).toBe(1)
   })
 
-  test("rm with no --expect auto-reads the current oid and removes the path", async () => {
+  test("rm with --base reads the oid at that base and removes the path", async () => {
     const backend = createMemBackend()
-    await writeOne(backend, "a.md", "one\n")
+    const seeded = await writeOne(backend, "a.md", "one\n")
 
-    const result = await run(backend, ["rm", ADDRESS, "-m", "rm a", "a.md"])
+    const result = await run(backend, ["rm", ADDRESS, "--base", seeded.stdout.trim(), "-m", "rm a", "a.md"])
     expect(result.code).toBe(0)
     expect((await run(backend, ["read", ADDRESS, "a.md"])).code).toBe(1)
   })
@@ -1201,9 +1248,9 @@ describe("gitomic CLI — rm", () => {
   test("rm removes several paths as one commit", async () => {
     const backend = createMemBackend()
     await writeOne(backend, "a.md", "a\n")
-    await writeOne(backend, "b.md", "b\n")
+    const seeded = await writeOne(backend, "b.md", "b\n")
 
-    const result = await run(backend, ["rm", ADDRESS, "-m", "rm both", "a.md", "b.md"])
+    const result = await run(backend, ["rm", ADDRESS, "--base", seeded.stdout.trim(), "-m", "rm both", "a.md", "b.md"])
     expect(result.code).toBe(0)
     expect((await run(backend, ["read", ADDRESS, "a.md"])).code).toBe(1)
     expect((await run(backend, ["read", ADDRESS, "b.md"])).code).toBe(1)
@@ -1220,9 +1267,10 @@ describe("gitomic CLI — rm", () => {
     expect((await run(backend, ["read", ADDRESS, "a.md"])).stdout).toBe("two\n")
   })
 
-  test("rm on an absent path with no --expect fails loudly (nothing to auto-read)", async () => {
+  test("rm on an absent path with --base fails loudly (nothing at base)", async () => {
     const backend = createMemBackend()
-    const result = await run(backend, ["rm", ADDRESS, "-m", "rm missing", "missing.md"])
+    const base = await backend.head("repo", "refs/heads/main")
+    const result = await run(backend, ["rm", ADDRESS, "--base", base, "-m", "rm missing", "missing.md"])
     expect(result.code).toBe(1)
     expect(result.stderr).toContain("missing.md")
   })
@@ -1237,19 +1285,30 @@ describe("gitomic CLI — rm", () => {
 describe("gitomic CLI — mv", () => {
   test("two -m values join as paragraphs, as git joins them (29417)", async () => {
     const backend = createMemBackend()
-    await writeOne(backend, "from.md", "body\n")
+    const seeded = await writeOne(backend, "from.md", "body\n")
 
-    const result = await run(backend, ["mv", ADDRESS, "-m", "subject line", "-m", "body paragraph", "from.md", "to.md"])
+    const result = await run(backend, [
+      "mv",
+      ADDRESS,
+      "--base",
+      seeded.stdout.trim(),
+      "-m",
+      "subject line",
+      "-m",
+      "body paragraph",
+      "from.md",
+      "to.md",
+    ])
     expect(result.code).toBe(0)
     const commit = await backend.readCommit("repo", result.stdout.trim())
     expect(commit.message).toMatch(/^gitomic: subject line\n\nbody paragraph\n/u)
   })
 
-  test("mv moves the content and clears the source (no --expect flag exists)", async () => {
+  test("mv with --expect moves the content and clears the source", async () => {
     const backend = createMemBackend()
     await writeOne(backend, "from.md", "body\n")
 
-    const result = await run(backend, ["mv", ADDRESS, "-m", "mv", "from.md", "to.md"])
+    const result = await run(backend, ["mv", ADDRESS, "--expect", oidOf("body\n"), "-m", "mv", "from.md", "to.md"])
     expect(result.code).toBe(0)
     expect((await run(backend, ["read", ADDRESS, "from.md"])).code).toBe(1)
     expect((await run(backend, ["read", ADDRESS, "to.md"])).stdout).toBe("body\n")
@@ -1258,9 +1317,9 @@ describe("gitomic CLI — mv", () => {
   test("mv refuses with exit 3 when the destination is already occupied, landing nothing", async () => {
     const backend = createMemBackend()
     await writeOne(backend, "from.md", "body\n")
-    await writeOne(backend, "to.md", "occupied\n")
+    const seeded = await writeOne(backend, "to.md", "occupied\n")
 
-    const result = await run(backend, ["mv", ADDRESS, "-m", "mv", "from.md", "to.md"])
+    const result = await run(backend, ["mv", ADDRESS, "--base", seeded.stdout.trim(), "-m", "mv", "from.md", "to.md"])
     expect(result.code).toBe(3)
     expect(result.stderr).toContain("kind=mv")
     expect(result.stderr).toContain("precondition=destination-absent")
@@ -1270,7 +1329,8 @@ describe("gitomic CLI — mv", () => {
 
   test("mv fails loudly on an absent source", async () => {
     const backend = createMemBackend()
-    const result = await run(backend, ["mv", ADDRESS, "-m", "mv", "missing.md", "to.md"])
+    const base = await backend.head("repo", "refs/heads/main")
+    const result = await run(backend, ["mv", ADDRESS, "--base", base, "-m", "mv", "missing.md", "to.md"])
     expect(result.code).toBe(1)
     expect(result.stderr).toContain("missing.md")
   })
@@ -1342,13 +1402,15 @@ describe("gitomic CLI — apply", () => {
     await writeOne(backend, "keep.md", "keep\n")
     await writeOne(backend, "gone.md", "bye\n")
     await writeOne(backend, "moved-from.md", "moving\n")
-    await writeOne(backend, "log.md", "line1\n")
+    const seeded = await writeOne(backend, "log.md", "line1\n")
     const putFile = await fileWith("new.md", "new content\n")
     const appendFile = await fileWith("log-append.md", "line2\n")
 
     const result = await run(backend, [
       "apply",
       ADDRESS,
+      "--base",
+      seeded.stdout.trim(),
       "-m",
       "mixed batch",
       "put",
@@ -1377,11 +1439,13 @@ describe("gitomic CLI — apply", () => {
   test("the overwrite-move: rm before mv frees the destination, landing both edits in one commit", async () => {
     const backend = createMemBackend()
     await writeOne(backend, "from.md", "body\n")
-    await writeOne(backend, "to.md", "occupied\n")
+    const seeded = await writeOne(backend, "to.md", "occupied\n")
 
     const result = await run(backend, [
       "apply",
       ADDRESS,
+      "--base",
+      seeded.stdout.trim(),
       "-m",
       "overwrite move",
       "rm",
@@ -1398,9 +1462,21 @@ describe("gitomic CLI — apply", () => {
   test("clause order matters: mv before rm refuses because the destination is still occupied", async () => {
     const backend = createMemBackend()
     await writeOne(backend, "from.md", "body\n")
-    await writeOne(backend, "to.md", "occupied\n")
+    const seeded = await writeOne(backend, "to.md", "occupied\n")
 
-    const result = await run(backend, ["apply", ADDRESS, "-m", "wrong order", "mv", "from.md", "to.md", "rm", "to.md"])
+    const result = await run(backend, [
+      "apply",
+      ADDRESS,
+      "--base",
+      seeded.stdout.trim(),
+      "-m",
+      "wrong order",
+      "mv",
+      "from.md",
+      "to.md",
+      "rm",
+      "to.md",
+    ])
     expect(result.code).toBe(3)
     expect(result.stderr).toContain("kind=mv")
     expect(result.stderr).toContain("precondition=destination-absent")
@@ -1425,6 +1501,7 @@ describe("gitomic CLI — apply", () => {
       "put",
       "b.md",
       putFile,
+      "--create",
       "rm",
       "a.md",
       "--expect",
@@ -1551,7 +1628,16 @@ describe("gitomic CLI — apply keyword-named paths (./ escape)", () => {
     const putFile = await fileWith("put-content.md", "i am the file named put\n")
 
     // A bare `put` in path position would start a second clause; `./put` is the path.
-    const result = await run(backend, ["apply", ADDRESS, "-m", "keyword-named path", "put", "./put", putFile])
+    const result = await run(backend, [
+      "apply",
+      ADDRESS,
+      "-m",
+      "keyword-named path",
+      "put",
+      "./put",
+      putFile,
+      "--create",
+    ])
     expect(result.code).toBe(0)
 
     // The escape names exactly `put` — not `./put`, which is not a valid gitomic path.
@@ -1561,9 +1647,19 @@ describe("gitomic CLI — apply keyword-named paths (./ escape)", () => {
 
   test("mv renames between keyword-named paths, both escaped with ./", async () => {
     const backend = createMemBackend()
-    await writeOne(backend, "rm", "body\n") // a path literally named `rm`
+    const seeded = await writeOne(backend, "rm", "body\n") // a path literally named `rm`
 
-    const result = await run(backend, ["apply", ADDRESS, "-m", "rename keyword path", "mv", "./rm", "./mv"])
+    const result = await run(backend, [
+      "apply",
+      ADDRESS,
+      "--base",
+      seeded.stdout.trim(),
+      "-m",
+      "rename keyword path",
+      "mv",
+      "./rm",
+      "./mv",
+    ])
     expect(result.code).toBe(0)
     expect((await run(backend, ["read", ADDRESS, "rm"])).code).toBe(1)
     expect((await run(backend, ["read", ADDRESS, "mv"])).stdout).toBe("body\n")
@@ -1595,18 +1691,37 @@ describe("gitomic CLI — --json receipt on write verbs", () => {
 
   test("rm --json prints the {oid, retries} receipt", async () => {
     const backend = createMemBackend()
-    await writeOne(backend, "a.md", "one\n")
+    const seeded = await writeOne(backend, "a.md", "one\n")
 
-    const result = await run(backend, ["rm", ADDRESS, "-m", "json rm", "--json", "a.md"])
+    const result = await run(backend, [
+      "rm",
+      ADDRESS,
+      "--base",
+      seeded.stdout.trim(),
+      "-m",
+      "json rm",
+      "--json",
+      "a.md",
+    ])
     expect(result.code).toBe(0)
     expect((JSON.parse(result.stdout.trim()) as { oid: string }).oid).toMatch(/^[0-9a-f]{40}$/)
   })
 
   test("mv --json prints the {oid, retries} receipt", async () => {
     const backend = createMemBackend()
-    await writeOne(backend, "from.md", "body\n")
+    const seeded = await writeOne(backend, "from.md", "body\n")
 
-    const result = await run(backend, ["mv", ADDRESS, "-m", "json mv", "--json", "from.md", "to.md"])
+    const result = await run(backend, [
+      "mv",
+      ADDRESS,
+      "--base",
+      seeded.stdout.trim(),
+      "-m",
+      "json mv",
+      "--json",
+      "from.md",
+      "to.md",
+    ])
     expect(result.code).toBe(0)
     expect((JSON.parse(result.stdout.trim()) as { oid: string }).oid).toMatch(/^[0-9a-f]{40}$/)
   })
@@ -1615,7 +1730,17 @@ describe("gitomic CLI — --json receipt on write verbs", () => {
     const backend = createMemBackend()
     const putFile = await fileWith("new.md", "new\n")
 
-    const result = await run(backend, ["apply", ADDRESS, "-m", "json apply", "--json", "put", "new.md", putFile])
+    const result = await run(backend, [
+      "apply",
+      ADDRESS,
+      "-m",
+      "json apply",
+      "--json",
+      "put",
+      "new.md",
+      putFile,
+      "--create",
+    ])
     expect(result.code).toBe(0)
     const receipt = JSON.parse(result.stdout.trim()) as { oid: string; retries: number }
     expect(receipt.oid).toMatch(/^[0-9a-f]{40}$/)
@@ -1732,5 +1857,151 @@ describe("gitomic CLI — usage errors (exit 2, never silent)", () => {
     const result = await run(backend, ["ls", ADDRESS, "--bogus"])
     expect(result.code).toBe(2)
     expect(result.stderr).toContain("--bogus")
+  })
+})
+
+describe("gitomic CLI — stale-base overwrite prevention", () => {
+  test("apply refuses whole-file replace on a multi-line file (exit 2) and preserves intervening commits", async () => {
+    const backend = createMemBackend()
+    const seed = await writeOne(backend, "hh.hab.tsx", "live-seats: old\nwire-dep: old\n", ["--create", "hh.hab.tsx"])
+    expect(seed.code).toBe(0)
+    const oldHunk = await fileWith("old-live.txt", "live-seats: old\n")
+    const newHunk = await fileWith("new-live.txt", "live-seats: updated\n")
+    const concurrent = await run(backend, [
+      "apply",
+      ADDRESS,
+      "-m",
+      "update live-seats",
+      "replace",
+      "hh.hab.tsx",
+      oldHunk,
+      newHunk,
+    ])
+    expect(concurrent.code).toBe(0)
+    const tip = concurrent.stdout.trim()
+    const tipFile = await fileWith("whole-old.tsx", "live-seats: updated\nwire-dep: old\n")
+    const staleDraft = await fileWith("whole-new.tsx", "live-seats: old\nwire-dep: removed\n")
+
+    const refused = await run(backend, [
+      "apply",
+      ADDRESS,
+      "--base",
+      tip,
+      "-m",
+      "whole-file replace",
+      "replace",
+      "hh.hab.tsx",
+      tipFile,
+      staleDraft,
+    ])
+    expect(refused.code).toBe(2)
+    expect(refused.stderr).toContain("spans the entire multi-line file")
+    expect((await run(backend, ["read", ADDRESS, "hh.hab.tsx"])).stdout).toBe("live-seats: updated\nwire-dep: old\n")
+
+    // Surrounding whitespace difference on whole-file replace is also refused.
+    const trimmedTipFile = await fileWith("whole-old-trimmed.tsx", "live-seats: updated\nwire-dep: old")
+    const trimmedDraft = await fileWith("whole-new-trimmed.tsx", "live-seats: old\nwire-dep: removed")
+    const trimmedRefused = await run(backend, [
+      "apply",
+      ADDRESS,
+      "--base",
+      tip,
+      "-m",
+      "trimmed whole-file replace",
+      "replace",
+      "hh.hab.tsx",
+      trimmedTipFile,
+      trimmedDraft,
+    ])
+    expect(trimmedRefused.code).toBe(2)
+    expect(trimmedRefused.stderr).toContain("spans the entire multi-line file")
+
+    // Multi-clause atomicity: an earlier valid clause does not land when a later whole-file replace refuses.
+    const sideFile = await fileWith("side.md", "should not land\n")
+    const multiRefused = await run(backend, [
+      "apply",
+      ADDRESS,
+      "--base",
+      tip,
+      "-m",
+      "atomic refusal",
+      "put",
+      "side.md",
+      sideFile,
+      "--create",
+      "replace",
+      "hh.hab.tsx",
+      tipFile,
+      staleDraft,
+    ])
+    expect(multiRefused.code).toBe(2)
+    expect(await backend.head("repo", "refs/heads/main")).toBe(tip)
+    expect((await run(backend, ["read", ADDRESS, "side.md"])).code).toBe(1)
+
+    // Narrow-hunk replace authored against the earlier seed cleanly survives the unrelated concurrent edit.
+    const narrowOld = await fileWith("old-wire.txt", "wire-dep: old\n")
+    const narrowNew = await fileWith("new-wire.txt", "wire-dep: removed\n")
+    const narrowOk = await run(backend, [
+      "apply",
+      ADDRESS,
+      "--base",
+      seed.stdout.trim(),
+      "-m",
+      "narrow-hunk wire edit",
+      "replace",
+      "hh.hab.tsx",
+      narrowOld,
+      narrowNew,
+    ])
+    expect(narrowOk.code).toBe(0)
+    expect((await run(backend, ["read", ADDRESS, "hh.hab.tsx"])).stdout).toBe(
+      "live-seats: updated\nwire-dep: removed\n",
+    )
+  })
+
+  test("apply refuses unanchored put, put-bytes, rm, and mv without --base, --expect, or --create (exit 2)", async () => {
+    const backend = createMemBackend()
+    const seed = await writeOne(backend, "a.md", "one\n", ["--create", "a.md"])
+    expect(seed.code).toBe(0)
+    const draft = await fileWith("draft.md", "stale\n")
+
+    const putRes = await run(backend, ["apply", ADDRESS, "-m", "unanchored put", "put", "a.md", draft])
+    expect(putRes.code).toBe(2)
+    expect(putRes.stderr).toContain("requires --base <oid>, --expect <oid>, or --create")
+
+    const putBytesRes = await run(backend, ["apply", ADDRESS, "-m", "unanchored put-bytes", "put-bytes", "a.md", draft])
+    expect(putBytesRes.code).toBe(2)
+    expect(putBytesRes.stderr).toContain("requires --base <oid>, --expect <oid>, or --create")
+
+    const rmRes = await run(backend, ["apply", ADDRESS, "-m", "unanchored rm", "rm", "a.md"])
+    expect(rmRes.code).toBe(2)
+    expect(rmRes.stderr).toContain("requires --base <oid> or --expect <oid>")
+
+    const mvRes = await run(backend, ["apply", ADDRESS, "-m", "unanchored mv", "mv", "a.md", "b.md"])
+    expect(mvRes.code).toBe(2)
+    expect(mvRes.stderr).toContain("requires --base <oid> or --expect <oid>")
+
+    expect((await run(backend, ["read", ADDRESS, "a.md"])).stdout).toBe("one\n")
+  })
+
+  test("standalone write, rm, and mv refuse unanchored mutations without --base, --expect, or --create (exit 2)", async () => {
+    const backend = createMemBackend()
+    const seed = await writeOne(backend, "a.md", "one\n", ["--create", "a.md"])
+    expect(seed.code).toBe(0)
+    const draft = await fileWith("draft.md", "stale\n")
+
+    const writeRes = await run(backend, ["write", ADDRESS, "-m", "unanchored write", `a.md=${draft}`])
+    expect(writeRes.code).toBe(2)
+    expect(writeRes.stderr).toContain("requires --base <oid>, --expect")
+
+    const rmRes = await run(backend, ["rm", ADDRESS, "-m", "unanchored rm", "a.md"])
+    expect(rmRes.code).toBe(2)
+    expect(rmRes.stderr).toContain("requires --base <oid> or --expect")
+
+    const mvRes = await run(backend, ["mv", ADDRESS, "-m", "unanchored mv", "a.md", "b.md"])
+    expect(mvRes.code).toBe(2)
+    expect(mvRes.stderr).toContain("requires --base <oid> or --expect")
+
+    expect((await run(backend, ["read", ADDRESS, "a.md"])).stdout).toBe("one\n")
   })
 })

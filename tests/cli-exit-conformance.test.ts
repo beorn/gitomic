@@ -83,7 +83,15 @@ const tip = async () => ({
 describe.each(targets)("the CLI exit contract on $name", (target) => {
   test("a stale --expect exits 3 with facts only, prints no receipt, and leaves the ref and tree unchanged", async () => {
     const address = target.address(fixture.repo)
-    const seeded = await cli(target, ["write", address, "-m", "seed", `a.md=${await file("one.md", "one\n")}`])
+    const seeded = await cli(target, [
+      "write",
+      address,
+      "-m",
+      "seed",
+      "--create",
+      "a.md",
+      `a.md=${await file("one.md", "one\n")}`,
+    ])
     expect(seeded.code).toBe(0)
     const original = await gitWithInput(fixture.repo, "one\n", "hash-object", "--stdin")
     const replaced = await cli(target, [
@@ -139,6 +147,7 @@ describe.each(targets)("the CLI exit contract on $name", (target) => {
       "put",
       "a.md",
       await file("a.md", "a\n"),
+      "--create",
     ])
     expect(refused.code).toBe(4)
     expect(refused.stdout).toBe("")
@@ -156,6 +165,7 @@ describe.each(targets)("the CLI exit contract on $name", (target) => {
       "put",
       "a.md",
       await file("a-seed.md", "row 1\nrow 2\n"),
+      "--create",
     ])
     expect(seeded.code).toBe(0)
     const before = await tip()
@@ -218,6 +228,8 @@ describe.each(targets)("the CLI exit contract on $name", (target) => {
     const refused = await cli(target, [
       "apply",
       address,
+      "--base",
+      gate.oid,
       "-m",
       "clobber protected",
       "put",
@@ -262,6 +274,7 @@ describe.each(targets)("the CLI exit contract on $name", (target) => {
       "put",
       "a.md",
       await file("a-seed.md", "row 1\nrow 2\n"),
+      "--create",
     ])
     expect(seeded.code).toBe(0)
     const before = await tip()
@@ -297,7 +310,19 @@ describe.each(targets)("the CLI exit contract on $name", (target) => {
   test("two stdin '-' operands in one apply exit 2 as usage error", async () => {
     const address = target.address(fixture.repo)
     const before = await tip()
-    const result = await cli(target, ["apply", address, "-m", "two stdin", "put", "a.md", "-", "append", "b.md", "-"])
+    const result = await cli(target, [
+      "apply",
+      address,
+      "-m",
+      "two stdin",
+      "put",
+      "a.md",
+      "-",
+      "--create",
+      "append",
+      "b.md",
+      "-",
+    ])
     expect(result.code).toBe(2)
     expect(result.stdout).toBe("")
     expect(result.stderr).toContain("gitomic: apply: stdin ('-') may only be used once in one apply invocation")
@@ -339,6 +364,7 @@ test.each(["rejected", "unknown"])("apply exits 1 and reports a %s publication w
     "put",
     "a.md",
     await file("a.md", "a\n"),
+    "--create",
   ])
   expect(result.code).toBe(1)
   expect(result.stdout).toBe("")

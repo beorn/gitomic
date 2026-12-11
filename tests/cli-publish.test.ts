@@ -95,7 +95,16 @@ describe("a repository that declares [publish] refuses a write addressed to its 
     const checkout = await cloneCheckout()
     await trustIn(checkout, declared)
 
-    const result = await run(backend, ["apply", `${checkout}#main`, "-m", "x", "put", "a.md", await file("a", "a\n")])
+    const result = await run(backend, [
+      "apply",
+      `${checkout}#main`,
+      "-m",
+      "x",
+      "put",
+      "a.md",
+      await file("a", "a\n"),
+      "--create",
+    ])
 
     expect(result.code).toBe(2)
     expect(result.stderr).toContain(
@@ -114,9 +123,9 @@ describe("a repository that declares [publish] refuses a write addressed to its 
     const path = await file("a", "a\n")
 
     for (const args of [
-      ["write", `${checkout}#main`, "-m", "x", `a.md=${path}`],
-      ["rm", `${checkout}#main`, "-m", "x", CANDIDATE_CONFIG],
-      ["mv", `${checkout}#main`, "-m", "x", CANDIDATE_CONFIG, "moved.conf"],
+      ["write", `${checkout}#main`, "-m", "x", "--create", "a.md", `a.md=${path}`],
+      ["rm", `${checkout}#main`, "-m", "x", "--base", declared, CANDIDATE_CONFIG],
+      ["mv", `${checkout}#main`, "-m", "x", "--base", declared, CANDIDATE_CONFIG, "moved.conf"],
     ]) {
       const result = await run(backend, args)
       expect(result.code, args[0]).toBe(2)
@@ -131,7 +140,16 @@ describe("a repository that declares [publish] refuses a write addressed to its 
     await trustIn(checkout, declared)
 
     const url = pathToFileURL(checkout).href
-    const result = await run(undefined, ["apply", `${url}#main`, "-m", "x", "put", "a.md", await file("a", "a\n")])
+    const result = await run(undefined, [
+      "apply",
+      `${url}#main`,
+      "-m",
+      "x",
+      "put",
+      "a.md",
+      await file("a", "a\n"),
+      "--create",
+    ])
 
     expect(result.code).toBe(2)
     expect(result.stderr).toContain(`${checkout} publishes through remote 'origin'`)
@@ -144,7 +162,16 @@ describe("a repository that declares [publish] refuses a write addressed to its 
     await trustIn(checkout, declared)
     await gitFrom(checkout, "remote", "remove", "origin")
 
-    const result = await run(backend, ["apply", `${checkout}#main`, "-m", "x", "put", "a.md", await file("a", "a\n")])
+    const result = await run(backend, [
+      "apply",
+      `${checkout}#main`,
+      "-m",
+      "x",
+      "put",
+      "a.md",
+      await file("a", "a\n"),
+      "--create",
+    ])
 
     expect(result.code).toBe(2)
     expect(result.stderr).toContain(
@@ -169,6 +196,7 @@ describe("what [publish] does not refuse", () => {
       "put",
       "a.md",
       await file("a", "a\n"),
+      "--create",
     ])
 
     expect(result.code, result.stderr).toBe(0)
@@ -191,7 +219,16 @@ describe("what [publish] does not refuse", () => {
     const checkout = await cloneCheckout()
     await trustIn(checkout, declared)
 
-    const result = await run(backend, ["apply", `${checkout}#main`, "-m", "x", "put", "a.md", await file("a", "a\n")])
+    const result = await run(backend, [
+      "apply",
+      `${checkout}#main`,
+      "-m",
+      "x",
+      "put",
+      "a.md",
+      await file("a", "a\n"),
+      "--create",
+    ])
 
     expect(result.code, result.stderr).toBe(0)
     expect(await tip(checkout)).toBe(result.stdout.trim())
@@ -211,6 +248,7 @@ describe("what [publish] does not refuse", () => {
       "put",
       "a.md",
       await file("a", "a\n"),
+      "--create",
     ])
 
     expect(result.code, result.stderr).toBe(0)
@@ -222,7 +260,16 @@ describe("what [publish] does not refuse", () => {
     const checkout = await cloneCheckout()
     await declareAtOrigin(PUBLISH)
 
-    const result = await run(backend, ["apply", `${checkout}#main`, "-m", "x", "put", "a.md", await file("a", "a\n")])
+    const result = await run(backend, [
+      "apply",
+      `${checkout}#main`,
+      "-m",
+      "x",
+      "put",
+      "a.md",
+      await file("a", "a\n"),
+      "--create",
+    ])
 
     expect(result.code, result.stderr).toBe(0)
     expect(await tip(checkout)).toBe(result.stdout.trim())

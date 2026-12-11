@@ -80,7 +80,15 @@ describe("gitomic CLI — the repository's gate and one exit-code table", () => 
     await declareCheck('echo "docs/a.md: heading missing"; exit 1')
     const before = await git(fixture.repo, "rev-parse", "main")
 
-    const result = await run(backend, ["write", address(), "-m", "refused", `docs/a.md=${await file("a.md", "a\n")}`])
+    const result = await run(backend, [
+      "write",
+      address(),
+      "-m",
+      "refused",
+      "--create",
+      "docs/a.md",
+      `docs/a.md=${await file("a.md", "a\n")}`,
+    ])
     expect(result.code).toBe(4)
     expect(result.stdout).toBe("")
     expect(result.stderr).toContain("candidate-refused: 1 reason(s)")
@@ -98,6 +106,7 @@ describe("gitomic CLI — the repository's gate and one exit-code table", () => 
       "put",
       "docs/a.md",
       await file("a.md", "a\n"),
+      "--create",
     ])
     expect(result.code).toBe(4)
   })
@@ -105,7 +114,15 @@ describe("gitomic CLI — the repository's gate and one exit-code table", () => 
   test("a landed write carries the gate's report: stderr in plain mode, a field in --json", async () => {
     await declareCheck('echo "pm-plan.md: a whole-plan finding"; exit 0')
 
-    const plain = await run(backend, ["write", address(), "-m", "lands", `docs/a.md=${await file("a.md", "a\n")}`])
+    const plain = await run(backend, [
+      "write",
+      address(),
+      "-m",
+      "lands",
+      "--create",
+      "docs/a.md",
+      `docs/a.md=${await file("a.md", "a\n")}`,
+    ])
     expect(plain.code).toBe(0)
     expect(plain.stdout).toMatch(/^[0-9a-f]{40}\n$/u)
     expect(plain.stderr).toContain("report: pm-plan.md: a whole-plan finding")
@@ -115,6 +132,8 @@ describe("gitomic CLI — the repository's gate and one exit-code table", () => 
       address(),
       "-m",
       "lands",
+      "--create",
+      "docs/b.md",
       "--json",
       `docs/b.md=${await file("b.md", "b\n")}`,
     ])
@@ -127,6 +146,8 @@ describe("gitomic CLI — the repository's gate and one exit-code table", () => 
       address(),
       "-m",
       "authored",
+      "--create",
+      "docs/a.md",
       "--author",
       "Dev Four <dev4@example.org>",
       "--trailer",
@@ -147,7 +168,15 @@ describe("gitomic CLI — the repository's gate and one exit-code table", () => 
   test("without --author the author resolves as `git commit` resolves it (ADR-0020's claimed fallback)", async () => {
     vi.stubEnv("GIT_AUTHOR_NAME", "Claimed Seat")
     vi.stubEnv("GIT_AUTHOR_EMAIL", "claimed@example.org")
-    const result = await run(backend, ["write", address(), "-m", "claimed", `docs/a.md=${await file("a.md", "a\n")}`])
+    const result = await run(backend, [
+      "write",
+      address(),
+      "-m",
+      "claimed",
+      "--create",
+      "docs/a.md",
+      `docs/a.md=${await file("a.md", "a\n")}`,
+    ])
     expect(result.code).toBe(0)
     const commit = await backend.readCommit(fixture.repo, result.stdout.trim())
     expect(commit.author).toEqual({ name: "Claimed Seat", email: "claimed@example.org" })
@@ -171,7 +200,15 @@ describe("gitomic CLI — the repository's gate and one exit-code table", () => 
     vi.stubEnv("GIT_CONFIG_KEY_2", "user.email")
     vi.stubEnv("GIT_CONFIG_VALUE_2", "")
     // A top-level path mints no directory, so this write's whole stderr stays the identity note asserted below (29724).
-    const result = await run(backend, ["write", address(), "-m", "anonymous", `a.md=${await file("a.md", "a\n")}`])
+    const result = await run(backend, [
+      "write",
+      address(),
+      "-m",
+      "anonymous",
+      "--create",
+      "a.md",
+      `a.md=${await file("a.md", "a\n")}`,
+    ])
     expect(result.code).toBe(0)
     expect(result.stderr).toMatch(
       /^gitomic: no author identity \(git var GIT_AUTHOR_IDENT exit 128: .+\); authoring as the committer\n$/u,
