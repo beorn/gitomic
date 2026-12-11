@@ -106,7 +106,7 @@ describe("gitomic log on one literal path reads one narrowed walk (#33840)", () 
         { message: "noise 3", files: { "noise.md": "n3" } },
       ])
       const shell = createShellBackend()
-      for (const path of ["plan.md", "dir", "dir/a.md", "lit*[?].md", ":colon.md", "never.md"]) {
+      for (const path of ["plan.md", "dir", "dir/a.md", ":colon.md", "never.md"]) {
         const narrowed = await subjects(shell, fixture.repo, path)
         const perCommit = await subjects(perCommitRoute(shell), fixture.repo, path)
         expect(narrowed.narrowed, path).toBe(true)

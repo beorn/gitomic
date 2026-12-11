@@ -624,7 +624,7 @@ URL and scp-style addresses use `openRemoteRepository` for the command's lifetim
 | `read <addr> <path> [--at <oid>]`                                          | the path's exact content                                             |
 | `ls <addr> [<glob>] [--at <oid>]`                                          | matching paths, sorted, one per line                                 |
 | `grep <addr> <pattern> [<glob>] [--at <oid>]`                              | `path:line` for every line matching the JS regex `pattern`           |
-| `log <addr> [<glob>] [--at <oid>] [--stop-at <oid>] [-n <count>] [--json]` | full commit id and first message line; JSON: `CommitMeta[]`          |
+| `log <addr> [<path>] [--at <oid>] [--stop-at <oid>] [-n <count>] [--json]` | full commit id and first message line; JSON: `CommitMeta[]`          |
 | `diff <addr> --base <oid> [--at <oid>] [<glob>] [--json]`                  | `A`, `D`, or `M`, a tab, then the path; JSON: `{ path, from, to }[]` |
 
 `read` on an absent path fails loudly (exit 1); `ls`/`grep` matching nothing print nothing and exit 0; `grep` skips a non-UTF-8 blob with a note on stderr rather than failing the whole scan.

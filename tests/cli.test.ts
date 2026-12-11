@@ -746,9 +746,6 @@ describe("gitomic CLI — history reads", () => {
       stdout: `${first.oid} history: first\n`,
       stderr: "",
     })
-    const filtered = await run(backend, ["log", ADDRESS, "dir/*.txt", "-n", "2", "--json"])
-    expect(filtered).toMatchObject({ code: 0, stderr: "" })
-    expect((JSON.parse(filtered.stdout) as CommitMeta[]).map(({ oid }) => oid)).toEqual([second.oid, first.oid])
     const literalLifecycle = await run(backend, ["log", ADDRESS, "dir/gone.txt", "-n", "2", "--json"])
     expect(literalLifecycle).toMatchObject({ code: 0, stderr: "" })
     expect((JSON.parse(literalLifecycle.stdout) as CommitMeta[]).map(({ oid }) => oid)).toEqual([second.oid, first.oid])
@@ -758,7 +755,7 @@ describe("gitomic CLI — history reads", () => {
       const short = await run(backend, [
         "log",
         ADDRESS,
-        "dir/*.txt",
+        "dir/gone.txt",
         "--at",
         second.oid,
         "-n",
@@ -771,7 +768,7 @@ describe("gitomic CLI — history reads", () => {
           ? `${JSON.stringify([records[0], records[1]])}\n`
           : `${second.oid} history: second\n${first.oid} history: first\n`,
       )
-      for (const fact of [ADDRESS, second.oid, "dir/*.txt", "2 of 3", "root after 3", "first-parent", "mode-only"]) {
+      for (const fact of [ADDRESS, second.oid, "dir/gone.txt", "2 of 3", "root after 3", "first-parent", "mode-only"]) {
         expect(short.stderr).toContain(fact)
       }
     }
@@ -831,29 +828,24 @@ describe("gitomic CLI — history reads", () => {
 
   test("exactly 1024 records ending at parent=null succeeds and explains the empty filtered scope", async () => {
     const { backend, tip } = await historyOfSize(1_024)
-    const result = await run(backend, ["log", ADDRESS, "absent/*", "-n", "1", "--json"])
+    const result = await run(backend, ["log", ADDRESS, "absent/file.txt", "-n", "1", "--json"])
     expect(result).toMatchObject({ code: 0, stdout: "[]\n" })
-    for (const fact of [ADDRESS, tip, "absent/*", "root", "first-parent", "mode-only"]) {
+    for (const fact of [ADDRESS, tip, "absent/file.txt", "root", "first-parent", "mode-only"]) {
       expect(result.stderr).toContain(fact)
     }
   })
 
-  test("refuses recursive '**' path globs before walking history, naming gitomic ls and the literal-path form", async () => {
+  test("refuses any glob syntax in gitomic log before walking history, naming gitomic ls and the literal-path form", async () => {
     const { backend, tip } = await historyOfSize(3)
     const readHistory = vi.fn(backend.readHistory)
     const readTree = vi.fn(backend.readTree)
     const observed: GitomicBackend = { ...backend, readHistory, readTree }
-    for (const argv of [
-      ["log", ADDRESS, "pm/@pm/infra/**/43957*", "-n", "5"],
-      ["log", ADDRESS, "absent/**", "-n", "1", "--json"],
-      ["log", ADDRESS, "**/*.md", "--stop-at", tip],
-    ]) {
-      const result = await run(observed, argv)
-      expect(result.code).toBe(2)
-      expect(result.stdout).toBe("")
-      expect(result.stderr).toContain("**")
-      expect(result.stderr).toContain("gitomic ls")
-      expect(result.stderr).toContain("literal")
+    for (const pattern of ["pm/@pm/infra/**/43957*", "dir/*.txt", "absent/?", "a/[bc].md", "**/*.md"]) {
+      const result = await run(observed, ["log", ADDRESS, pattern, "--stop-at", tip])
+      expect(result.code, pattern).toBe(2)
+      expect(result.stdout, pattern).toBe("")
+      expect(result.stderr, pattern).toContain("gitomic ls")
+      expect(result.stderr, pattern).toContain("literal")
     }
     expect(readHistory).not.toHaveBeenCalled()
     expect(readTree).not.toHaveBeenCalled()
@@ -871,9 +863,10 @@ describe("gitomic CLI — history reads", () => {
     expect(literal.stderr).toContain("reached root after 1025 commits")
     expect(wholeTrees).not.toHaveBeenCalled()
     for (const json of [[], ["--json"]]) {
-      const result = await run(backend, ["log", ADDRESS, "absent/*", "-n", "1", ...json])
+      const result = await run(backend, ["log", ADDRESS, "absent/file.txt", "-n", "1", ...json])
       expect(result).toMatchObject({ code: 0, stdout: json.length > 0 ? "[]\n" : "" })
-      for (const fact of [ADDRESS, tip, "absent/*", "1025", "first-parent"]) expect(result.stderr).toContain(fact)
+      for (const fact of [ADDRESS, tip, "absent/file.txt", "1025", "first-parent"])
+        expect(result.stderr).toContain(fact)
     }
     const narrowed: Array<string | undefined> = []
     const observed: GitomicBackend = {
@@ -897,9 +890,10 @@ describe("gitomic CLI — history reads", () => {
       const tree = await gitWithInput(fixture.repo, `100644 blob ${blob}\timage.bin\0`, "mktree", "-z")
       const root = await git(fixture.repo, "commit-tree", tree, "-m", "binary root")
       const backend = createShellBackend()
-      const log = await run(backend, ["log", fixture.repo, "*.bin", "--at", root, "--json"])
+      const log = await run(backend, ["log", fixture.repo, "image.bin", "--at", root, "--json"])
       expect(log.code).toBe(0)
       expect(log.stderr).toContain("1 of 50")
+      expect(log.stderr).toContain('filter="image.bin"')
       expect(JSON.parse(log.stdout)).toEqual([
         {
           oid: root,
@@ -916,9 +910,6 @@ describe("gitomic CLI — history reads", () => {
           timestamp: 946_684_800,
         },
       ])
-      const literalRoot = await run(backend, ["log", fixture.repo, "image.bin", "--at", root, "--json"])
-      expect(literalRoot).toMatchObject({ code: log.code, stdout: log.stdout })
-      expect(literalRoot.stderr).toContain('filter="image.bin"')
       const executableTree = await gitWithInput(fixture.repo, `100755 blob ${blob}\timage.bin\0`, "mktree", "-z")
       const modeOnly = await git(fixture.repo, "commit-tree", executableTree, "-p", root, "-m", "mode only")
       const emptyTree = await gitWithInput(fixture.repo, "", "mktree")
