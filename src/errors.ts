@@ -311,8 +311,11 @@ export class RelativeOnlyEditRefused extends Error {
 
   constructor(path: string, kind: EditKind, head: string, options?: ErrorOptions) {
     super(
-      `gitomic: ${path} is declared relative-only in .gitomic.conf ([edits] relative-only at head ${head}); ` +
-        `put, put-bytes, rm, and mv are refused; use 'replace' or 'append'`,
+      kind === "replace"
+        ? `gitomic: ${path} is declared relative-only in .gitomic.conf ([edits] relative-only at head ${head}); ` +
+            `whole-file 'replace' is refused; pass only the changed block to 'replace', or use 'append'`
+        : `gitomic: ${path} is declared relative-only in .gitomic.conf ([edits] relative-only at head ${head}); ` +
+            `put, put-bytes, rm, and mv are refused; use 'replace' or 'append'`,
       options,
     )
     this.path = path

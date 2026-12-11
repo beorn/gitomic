@@ -472,7 +472,7 @@ describe("kept Git processes (42107)", () => {
     async function* stdin(): AsyncGenerator<string> {
       yield "written by one command\n"
     }
-    const code = await main(["write", `${fixture.repo}#main`, "-m", "one command", "a/b.md=-"], {
+    const code = await main(["write", `${fixture.repo}#main`, "-m", "one command", "--create", "a/b.md", "a/b.md=-"], {
       stdin: stdin(),
       stdout: { write: () => true },
       stderr: { write: (chunk: string) => stderr.push(chunk) },
