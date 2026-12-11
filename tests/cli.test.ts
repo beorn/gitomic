@@ -831,11 +831,32 @@ describe("gitomic CLI — history reads", () => {
 
   test("exactly 1024 records ending at parent=null succeeds and explains the empty filtered scope", async () => {
     const { backend, tip } = await historyOfSize(1_024)
-    const result = await run(backend, ["log", ADDRESS, "absent/**", "-n", "1", "--json"])
+    const result = await run(backend, ["log", ADDRESS, "absent/*", "-n", "1", "--json"])
     expect(result).toMatchObject({ code: 0, stdout: "[]\n" })
-    for (const fact of [ADDRESS, tip, "absent/**", "root", "first-parent", "mode-only"]) {
+    for (const fact of [ADDRESS, tip, "absent/*", "root", "first-parent", "mode-only"]) {
       expect(result.stderr).toContain(fact)
     }
+  })
+
+  test("refuses recursive '**' path globs before walking history, naming gitomic ls and the literal-path form", async () => {
+    const { backend, tip } = await historyOfSize(3)
+    const readHistory = vi.fn(backend.readHistory)
+    const readTree = vi.fn(backend.readTree)
+    const observed: GitomicBackend = { ...backend, readHistory, readTree }
+    for (const argv of [
+      ["log", ADDRESS, "pm/@pm/infra/**/43957*", "-n", "5"],
+      ["log", ADDRESS, "absent/**", "-n", "1", "--json"],
+      ["log", ADDRESS, "**/*.md", "--stop-at", tip],
+    ]) {
+      const result = await run(observed, argv)
+      expect(result.code).toBe(2)
+      expect(result.stdout).toBe("")
+      expect(result.stderr).toContain("**")
+      expect(result.stderr).toContain("gitomic ls")
+      expect(result.stderr).toContain("literal")
+    }
+    expect(readHistory).not.toHaveBeenCalled()
+    expect(readTree).not.toHaveBeenCalled()
   })
 
   test("past 1024 records with a remaining parent pages to root and reports no matches without expanding whole trees", async () => {
@@ -850,9 +871,9 @@ describe("gitomic CLI — history reads", () => {
     expect(literal.stderr).toContain("reached root after 1025 commits")
     expect(wholeTrees).not.toHaveBeenCalled()
     for (const json of [[], ["--json"]]) {
-      const result = await run(backend, ["log", ADDRESS, "absent/**", "-n", "1", ...json])
+      const result = await run(backend, ["log", ADDRESS, "absent/*", "-n", "1", ...json])
       expect(result).toMatchObject({ code: 0, stdout: json.length > 0 ? "[]\n" : "" })
-      for (const fact of [ADDRESS, tip, "absent/**", "1025", "first-parent"]) expect(result.stderr).toContain(fact)
+      for (const fact of [ADDRESS, tip, "absent/*", "1025", "first-parent"]) expect(result.stderr).toContain(fact)
     }
     const narrowed: Array<string | undefined> = []
     const observed: GitomicBackend = {

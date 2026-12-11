@@ -497,6 +497,11 @@ async function runLog(args: string[], stdout: CliWriter, stderr: CliWriter, sour
   if (stopAt !== undefined && glob === undefined) {
     throw new UsageError("--stop-at bounds a filtered read; give a path or glob")
   }
+  if (glob !== undefined && glob.includes("**")) {
+    throw new UsageError(
+      `recursive '**' glob ${JSON.stringify(glob)} is refused in gitomic log (forces a per-commit diff across full history); resolve the path with \`gitomic ls ${address} ${JSON.stringify(glob)}\`, then pass a literal path`,
+    )
+  }
   const rawLimit = optionalStringFlag(flags, "-n")
   const limit = rawLimit === undefined ? 50 : Number(rawLimit)
   if (
