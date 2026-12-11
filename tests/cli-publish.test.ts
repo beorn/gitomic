@@ -180,6 +180,28 @@ describe("a repository that declares [publish] refuses a write addressed to its 
     )
     expect(await tip(checkout)).toBe(declared)
   })
+
+  test("a historical --base predating [publish] still refuses against the checkout's current head", async () => {
+    const prePublish = await git(origin.repo, "rev-parse", "refs/heads/main")
+    const declared = await declareAtOrigin(PUBLISH)
+    const checkout = await cloneCheckout()
+    await trustIn(checkout, declared)
+    const path = await file("a", "a\n")
+
+    for (const args of [
+      ["write", `${checkout}#main`, "--base", prePublish, "-m", "x", `a.md=${path}`],
+      ["rm", `${checkout}#main`, "--base", prePublish, "-m", "x", CANDIDATE_CONFIG],
+      ["mv", `${checkout}#main`, "--base", prePublish, "-m", "x", CANDIDATE_CONFIG, "moved.conf"],
+      ["apply", `${checkout}#main`, "--base", prePublish, "-m", "x", "put", "a.md", path],
+    ]) {
+      const result = await run(backend, args)
+      expect(result.code, args[0]).toBe(2)
+      expect(result.stderr, args[0]).toContain(
+        `publishes through remote 'origin' (${CANDIDATE_CONFIG} [publish] at base ${declared})`,
+      )
+    }
+    expect(await tip(checkout)).toBe(declared)
+  })
 })
 
 describe("what [publish] does not refuse", () => {

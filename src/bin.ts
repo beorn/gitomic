@@ -789,8 +789,9 @@ async function runWrite(
 
   using repository = await openAddressFor(address, source)
   const store = await open({ ...repository, ...(writer === undefined ? {} : { writer }) })
-  const base = explicitBase ?? (await store.head())
-  await refuseCheckoutOfPublishedRepository(repository, store, base)
+  const head = await store.head()
+  await refuseCheckoutOfPublishedRepository(repository, store, head)
+  const base = explicitBase ?? head
   const snapshot = store.at(base)
   const edits: Edit[] = []
   for (const { path, file } of pairs) {
@@ -807,7 +808,7 @@ async function runWrite(
       checkoutPath,
       committed.oid,
       repository,
-      base,
+      head,
       expectedDirtyPaths,
       stderr,
     )
@@ -846,8 +847,9 @@ async function runRm(args: string[], stdout: CliWriter, stderr: CliWriter, sourc
 
   using repository = await openAddressFor(address, source)
   const store = await open({ ...repository, ...(writer === undefined ? {} : { writer }) })
-  const base = explicitBase ?? (await store.head())
-  await refuseCheckoutOfPublishedRepository(repository, store, base)
+  const head = await store.head()
+  await refuseCheckoutOfPublishedRepository(repository, store, head)
+  const base = explicitBase ?? head
   const snapshot = store.at(base)
   const edits: Edit[] = []
   for (const path of paths) {
@@ -882,8 +884,9 @@ async function runMv(args: string[], stdout: CliWriter, stderr: CliWriter, sourc
 
   using repository = await openAddressFor(address, source)
   const store = await open({ ...repository, ...(writer === undefined ? {} : { writer }) })
-  const base = explicitBase ?? (await store.head())
-  await refuseCheckoutOfPublishedRepository(repository, store, base)
+  const head = await store.head()
+  await refuseCheckoutOfPublishedRepository(repository, store, head)
+  const base = explicitBase ?? head
   const snapshot = store.at(base)
   const expect = await removalPrecondition(from, explicitExpect, snapshot)
   if (expect === undefined) throw new Error(`source path not found: ${JSON.stringify(from)} at ${address}`)
@@ -973,8 +976,9 @@ async function runApply(
 
   using repository = await openAddressFor(address, source)
   const store = await open({ ...repository, ...(writer === undefined ? {} : { writer }) })
-  const startBase = base ?? (await store.head())
-  await refuseCheckoutOfPublishedRepository(repository, store, startBase)
+  const head = await store.head()
+  await refuseCheckoutOfPublishedRepository(repository, store, head)
+  const startBase = base ?? head
   const snapshot = store.at(startBase)
   let stdinClaimed = false
   const claimStdin = async (): Promise<string> => {
@@ -997,7 +1001,7 @@ async function runApply(
       checkoutPath,
       committed.oid,
       repository,
-      startBase,
+      head,
       expectedDirtyPaths,
       stderr,
     )
