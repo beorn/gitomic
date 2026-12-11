@@ -296,7 +296,7 @@ const VERB_USAGE: Record<(typeof VERBS)[number], string> = {
   read: "gitomic read <repo>#<ref> <path> [--at <oid>]",
   ls: "gitomic ls <repo>#<ref> [glob] [--at <oid>]",
   grep: "gitomic grep <repo>#<ref> <pattern> [glob] [--at <oid>]",
-  log: "gitomic log <repo>#<ref> [glob] [--at <oid>] [--stop-at <oid>] [-n <count>] [--json]",
+  log: "gitomic log <repo>#<ref> [path] [--at <oid>] [--stop-at <oid>] [-n <count>] [--json]",
   diff: "gitomic diff <repo>#<ref> --base <oid> [glob] [--at <oid>] [--json]",
   origin: "gitomic origin --repo <path>",
   write:
@@ -329,12 +329,13 @@ export async function logGlobMatches(options: {
 }): Promise<{ commits: CommitMeta[]; walked: number; anchorConsumed: boolean; reachedRoot: boolean }> {
   const { reader, from, limit, glob, pageSize = HISTORY_SCAN_LIMIT, stopAt } = options
   const normalized = glob.normalize("NFC")
-  // Literal file history asks the existing scoped snapshot question, rather than expanding two whole trees.
-  // Other patterns retain glob semantics, including invalid/reserved path spellings that simply match nothing.
+  if (/[*?[]/u.test(normalized)) {
+    throw new UsageError(
+      `glob ${JSON.stringify(glob)} is refused in gitomic log (only literal paths are supported); resolve the path with \`gitomic ls <repo>#<ref> ${JSON.stringify(glob)}\`, then pass a literal path`,
+    )
+  }
   const literalPath =
-    !/[*?[]/u.test(normalized) && invalidTreePathReason(normalized) === undefined && isPublicPath(normalized)
-      ? normalized
-      : undefined
+    invalidTreePathReason(normalized) === undefined && isPublicPath(normalized) ? normalized : undefined
   const commits: CommitMeta[] = []
   // #33840: an unbounded literal read asks the backend's one narrowed walk for candidates, then applies the SAME rule
   // the per-commit walk below applies, to those candidates only. A stop-at read keeps the per-commit walk: its anchor
@@ -363,14 +364,8 @@ export async function logGlobMatches(options: {
     walked += page.length
     for (const commit of page) {
       const atAnchor = stopAt !== undefined && commit.oid === stopAt
-      if (literalPath !== undefined) {
-        if (await literalPathChanged(reader, commit, literalPath)) commits.push(commit)
-      } else {
-        const paths =
-          commit.parent === null
-            ? await reader.at(commit.oid).keys()
-            : (await reader.diff(commit.parent, commit.oid)).map(({ path }) => path)
-        if (paths.some((path) => matchGlob(glob, path))) commits.push(commit)
+      if (literalPath !== undefined && (await literalPathChanged(reader, commit, literalPath))) {
+        commits.push(commit)
       }
       if (atAnchor) {
         anchorConsumed = true
@@ -469,17 +464,17 @@ async function runLog(args: string[], stdout: CliWriter, stderr: CliWriter, sour
     "--json": "boolean",
   })
   const address = requirePositional(positionals, 0, "<address>")
-  assertNoExtraPositionals(positionals, 2, "<addr> [glob]", "log")
+  assertNoExtraPositionals(positionals, 2, "<addr> [path]", "log")
   const glob = positionals.at(1)
   let from = oidFlag(flags, "--at")
   const stopAt = oidFlag(flags, "--stop-at")
   // The bound exists for the filtered walk; on an unfiltered read it would accept and then do nothing.
   if (stopAt !== undefined && glob === undefined) {
-    throw new UsageError("--stop-at bounds a filtered read; give a path or glob")
+    throw new UsageError("--stop-at bounds a filtered read; give a literal path")
   }
-  if (glob !== undefined && glob.includes("**")) {
+  if (glob !== undefined && /[*?[]/u.test(glob)) {
     throw new UsageError(
-      `recursive '**' glob ${JSON.stringify(glob)} is refused in gitomic log (forces a per-commit diff across full history); resolve the path with \`gitomic ls ${address} ${JSON.stringify(glob)}\`, then pass a literal path`,
+      `glob ${JSON.stringify(glob)} is refused in gitomic log (only literal paths are supported); resolve the path with \`gitomic ls ${address} ${JSON.stringify(glob)}\`, then pass a literal path`,
     )
   }
   const rawLimit = optionalStringFlag(flags, "-n")
