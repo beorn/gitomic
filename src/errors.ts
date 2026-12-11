@@ -132,6 +132,36 @@ export class RemoteWriteOutcomeUnknown extends Error {
   }
 }
 
+function formatPublicationReadback(
+  verified: "no-receipt" | "unverified",
+  verificationError: unknown,
+  attempt:
+    | {
+        readonly candidate: Oid
+        readonly base: Oid
+        readonly expected: Oid | null
+        readonly observed?: Oid | null
+      }
+    | undefined,
+): string {
+  if (verified === "unverified") {
+    const detail = verificationError instanceof Error ? verificationError.message : String(verificationError)
+    if (attempt !== undefined && attempt.observed !== undefined) {
+      return `Ref readback failed at tip ${attempt.observed ?? "absent"}: ${detail}.`
+    }
+    return `Ref readback failed: ${detail}.`
+  }
+  if (attempt !== undefined && attempt.observed !== undefined) {
+    const observed = attempt.observed ?? "absent"
+    const expected = attempt.expected ?? "absent"
+    if (attempt.observed === attempt.expected) {
+      return `Readback saw tip ${observed} (unchanged from expected ${expected}; remote push may still be finishing); transaction absent as of readback.`
+    }
+    return `Readback saw tip ${observed} (advanced from expected ${expected} by another writer); transaction absent as of readback.`
+  }
+  return "Readback found no receipt; transaction absent as of readback."
+}
+
 /** A publish threw and its transaction receipt could not prove that it landed. */
 export class PublicationUnknown extends AggregateError {
   readonly label: string
@@ -162,7 +192,9 @@ export class PublicationUnknown extends AggregateError {
   ) {
     super(
       verified === "unverified" ? [cause, verificationError] : [cause],
-      `Transaction publication to ${label} is unknown; do not blindly retry. ${cause instanceof Error ? cause.message : String(cause)}`,
+      `Transaction publication to ${label} is unknown; do not blindly retry. ` +
+        `${formatPublicationReadback(verified, verificationError, attempt)} ` +
+        `Cause: ${cause instanceof Error ? cause.message : String(cause)}`,
       { cause },
     )
     this.label = label

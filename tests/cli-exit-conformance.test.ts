@@ -372,3 +372,126 @@ test.each(["rejected", "unknown"])("apply exits 1 and reports a %s publication w
   expect(result.stderr).not.toMatch(/\n\s+at /)
   expect(await tip()).toEqual(before)
 })
+
+/**
+ * @failure On an unknown push outcome, `gitomic apply` already reads the ref back into `PublicationUnknown.verified`
+ * and `attempt.observed`, but omitted those facts from CLI stderr (#44116).
+ * @level l2
+ * @consumer CLI apply callers deciding whether a timed-out push landed or another writer moved the ref
+ * @testonly none: existing CLI backend injection, real repository fixture and public apply entry.
+ */
+describe("apply reports PublicationUnknown readback facts on stderr (#44116)", () => {
+  test("reports verified=no-receipt with observed===expected when ref tip is unchanged", async () => {
+    const shell = createShellBackend()
+    let candidateOid = ""
+    const target: Target = {
+      name: "unknown-unchanged",
+      address: (repo) => `${repo}#main`,
+      backend: {
+        ...shell,
+        async compareAndSwap(_repo, _ref, next) {
+          candidateOid = next
+          throw new Error("git push timed out")
+        },
+      },
+    }
+    const before = await tip()
+    const result = await cli(target, [
+      "apply",
+      target.address(fixture.repo),
+      "-m",
+      "timed out push",
+      "put",
+      "a.md",
+      await file("a.md", "a\n"),
+      "--create",
+    ])
+    expect(result.code).toBe(1)
+    expect(result.stdout).toBe("")
+    expect(result.stderr).toContain("transaction absent as of readback")
+    expect(result.stderr).toContain("unchanged from expected")
+    expect(result.stderr).toContain(
+      `verified=no-receipt observed=${before.ref} expected=${before.ref} candidate=${candidateOid} base=${before.ref}`,
+    )
+    expect(result.stderr).toContain("git push timed out")
+  })
+
+  test("reports verified=no-receipt with observed!==expected when another writer advanced the ref", async () => {
+    const shell = createShellBackend()
+    const before = await tip()
+    let candidateOid = ""
+    let winnerOid = ""
+    const target: Target = {
+      name: "unknown-advanced",
+      address: (repo) => `${repo}#main`,
+      backend: {
+        ...shell,
+        async compareAndSwap(repo, _ref, next) {
+          candidateOid = next
+          // Simulate another writer landing on the ref while our push timed out.
+          const other = await open({ repo, ref: "main", writer: "other", backend: shell })
+          const landed = await other.transact(async (map) => map.set("other.md", "winner\n"), "competing write")
+          winnerOid = landed.oid
+          throw new Error("git push timed out")
+        },
+      },
+    }
+    const result = await cli(target, [
+      "apply",
+      target.address(fixture.repo),
+      "-m",
+      "timed out push",
+      "put",
+      "a.md",
+      await file("a.md", "a\n"),
+      "--create",
+    ])
+    expect(result.code).toBe(1)
+    expect(result.stdout).toBe("")
+    expect(result.stderr).toContain("transaction absent as of readback")
+    expect(result.stderr).toContain(`advanced from expected ${before.ref} by another writer`)
+    expect(result.stderr).toContain(
+      `verified=no-receipt observed=${winnerOid} expected=${before.ref} candidate=${candidateOid} base=${before.ref}`,
+    )
+  })
+
+  test("reports verified=unverified and names the readback failure when post-unknown refresh fails", async () => {
+    const shell = createShellBackend()
+    let candidateOid = ""
+    let casCalled = false
+    const target: Target = {
+      name: "unknown-unverified",
+      address: (repo) => `${repo}#main`,
+      backend: {
+        ...shell,
+        async head(repo, ref) {
+          if (casCalled) throw new Error("readback connection refused")
+          return shell.head(repo, ref)
+        },
+        async compareAndSwap(_repo, _ref, next) {
+          casCalled = true
+          candidateOid = next
+          throw new Error("git push timed out")
+        },
+      },
+    }
+    const before = await tip()
+    const result = await cli(target, [
+      "apply",
+      target.address(fixture.repo),
+      "-m",
+      "timed out push",
+      "put",
+      "a.md",
+      await file("a.md", "a\n"),
+      "--create",
+    ])
+    expect(result.code).toBe(1)
+    expect(result.stdout).toBe("")
+    expect(result.stderr).toContain("Ref readback failed: readback connection refused")
+    expect(result.stderr).toContain(
+      `verified=unverified expected=${before.ref} candidate=${candidateOid} base=${before.ref}`,
+    )
+    expect(result.stderr).not.toContain("observed=")
+  })
+})

@@ -15,6 +15,7 @@ import {
   CANDIDATE_CONFIG,
   CandidateRefused,
   EditDoesNotApply,
+  PublicationUnknown,
   RelativeOnlyEditRefused,
   keptStoreMaintenanceReason,
   maintainStore,
@@ -1901,6 +1902,20 @@ function describeFailure(error: unknown): string {
   return error.message
 }
 
+/** Facts only: post-unknown readback state, observed/expected tips, candidate and base commits (#44116). */
+function formatPublicationUnknown(error: PublicationUnknown): string {
+  const fields: string[] = [`verified=${error.verified}`]
+  if (error.attempt !== undefined) {
+    if ("observed" in error.attempt && error.attempt.observed !== undefined) {
+      fields.push(`observed=${error.attempt.observed ?? "absent"}`)
+    }
+    fields.push(`expected=${error.attempt.expected ?? "absent"}`)
+    fields.push(`candidate=${error.attempt.candidate}`)
+    fields.push(`base=${error.attempt.base}`)
+  }
+  return `gitomic: ${error.message}\n${fields.join(" ")}\n`
+}
+
 function reportError(error: unknown, stderr: CliWriter): number {
   if (error instanceof UsageError || error instanceof WholeFileReplaceError) {
     stderr.write(`gitomic: ${error.message}\n`)
@@ -1921,6 +1936,10 @@ function reportError(error: unknown, stderr: CliWriter): number {
   if (error instanceof RuntimeUnsupported) {
     stderr.write(`gitomic: ${error.message}\nkind=runtime-unsupported\n`)
     return RUNTIME_UNSUPPORTED
+  }
+  if (error instanceof PublicationUnknown) {
+    stderr.write(formatPublicationUnknown(error))
+    return RUNTIME_ERROR
   }
   stderr.write(`gitomic: ${describeFailure(error)}\n`)
   return RUNTIME_ERROR
