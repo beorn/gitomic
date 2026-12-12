@@ -1137,8 +1137,8 @@ function carryIndexTo(
       return refuse(`${ref} in ${repoRoot}: ${String(error)}. Nothing was changed.`)
     }
   }
-  // Dirt is measured against HEAD (`tip`), so a worktree file already equal to tip is absent from `expected` even
-  // though the stale index still holds `ancestor`. Inspect the skipped commit's delta instead.
+  // The expected paths also include the stale index's changes against `tip`. Use the skipped commits' delta to
+  // distinguish those paths from other dirt before carrying the index forward.
   const matching = matchingLandingDirt(repoRoot, ancestor, tip, nulPaths(delta.stdout), baseEnv)
   if (!matching.ok) return refuse(`${ref} in ${repoRoot}: ${matching.detail}. Nothing was changed.`)
   const restoredFrom = restoreStaleRendered(repoRoot, matching.staleRendered, baseEnv)

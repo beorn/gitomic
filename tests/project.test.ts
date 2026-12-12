@@ -1121,7 +1121,7 @@ describe("gitomic project and checkout synchronization", () => {
     const dirtReads = () =>
       vi.mocked(spawnSync).mock.calls.filter((c) => {
         const args = c[1] as string[]
-        return args.includes("diff") && args.includes("--name-only") && args.includes("HEAD")
+        return args.includes("diff-index") && args.includes("--cached") && args.includes("--name-only")
       }).length
 
     test("#43368: deferDirtCheck leaves out the post-merge dirt read; verifyCheckoutDirt later answers what the inline check answers", () => {
@@ -1752,7 +1752,7 @@ describe("gitomic project and checkout synchronization", () => {
       // The index remembers the ancestor while the checkout already holds the landing's shape.
       git(repo, "read-tree", ancestor)
       const expectedDirtyPaths = worktreeDirtyPaths(repo)
-      expect(expectedDirtyPaths).toEqual([".km"])
+      expect(expectedDirtyPaths).toEqual([".km", ".km/config.yaml"])
 
       const outcome = synchronizeCheckoutToCommit({
         repoRoot: repo,
