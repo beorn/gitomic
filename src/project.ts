@@ -518,9 +518,10 @@ export function worktreeDirtyPaths(
   let tracked = source.cached
   if (source.head !== undefined) {
     const preload = options.preloadIndex === false ? ["-c", "core.preloadIndex=false"] : []
+    // A rename dirties both its source and its destination.
     const result = git(
       repoRoot,
-      readonlyArgs([...preload, "diff", "--name-only", "-z", "HEAD", "--"]),
+      readonlyArgs([...preload, "diff", "--no-renames", "--name-only", "-z", "HEAD", "--"]),
       undefined,
       baseEnv,
     )

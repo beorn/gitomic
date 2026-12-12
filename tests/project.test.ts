@@ -858,6 +858,14 @@ describe("gitomic project and checkout synchronization", () => {
       expect(worktreeDirtyPaths(checkout)).toEqual([" leading.md", ".gitignore", "new-untracked.md", "tracked.md"])
     })
 
+    test("worktreeDirtyPaths reports both paths of a staged rename", () => {
+      const { checkout } = remoteFixture()
+      git(checkout, "config", "diff.renames", "true")
+      git(checkout, "mv", "tracked.md", "renamed.md")
+
+      expect(worktreeDirtyPaths(checkout)).toEqual(["renamed.md", "tracked.md"])
+    })
+
     test("raw checkout evidence enumerates a HEAD listing larger than one MiB", () => {
       const { checkout } = remoteFixture()
       const blob = git(checkout, "rev-parse", "HEAD:tracked.md")
