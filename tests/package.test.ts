@@ -147,8 +147,10 @@ describe("package dependency boundary", () => {
       "./adapters": "./src/adapters.ts",
       "./checkout-lock": "./src/checkout-lock.ts",
       "./events": "./src/events.ts",
+      "./git-object": "./src/git-object.ts",
       "./iso": "./src/iso.ts",
       "./mem": "./src/mem.ts",
+      "./shell": "./src/shell.ts",
     }
 
     expect(packageManifest.types).toBeUndefined()
@@ -162,8 +164,10 @@ describe("package dependency boundary", () => {
       "./adapters": { types: "./dist/adapters.d.ts", import: "./dist/adapters.js" },
       "./checkout-lock": { types: "./dist/checkout-lock.d.ts", import: "./dist/checkout-lock.js" },
       "./events": { types: "./dist/events.d.ts", import: "./dist/events.js" },
+      "./git-object": { types: "./dist/git-object.d.ts", import: "./dist/git-object.js" },
       "./iso": { types: "./dist/iso.d.ts", import: "./dist/iso.js" },
       "./mem": { types: "./dist/mem.d.ts", import: "./dist/mem.js" },
+      "./shell": { types: "./dist/shell.d.ts", import: "./dist/shell.js" },
     })
   })
 

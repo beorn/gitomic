@@ -63,6 +63,10 @@
         "types": "./dist/events.d.ts",
         "import": "./dist/events.js"
       },
+      "./git-object": {
+        "types": "./dist/git-object.d.ts",
+        "import": "./dist/git-object.js"
+      },
       "./iso": {
         "types": "./dist/iso.d.ts",
         "import": "./dist/iso.js"
@@ -70,6 +74,10 @@
       "./mem": {
         "types": "./dist/mem.d.ts",
         "import": "./dist/mem.js"
+      },
+      "./shell": {
+        "types": "./dist/shell.d.ts",
+        "import": "./dist/shell.js"
       }
     },
     "access": "public"
