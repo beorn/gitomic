@@ -2007,6 +2007,37 @@ describe("gitomic project and checkout synchronization", () => {
         },
       )
 
+      test("explicit recovery retains both paths of an unrelated staged rename", () => {
+        const { checkout, landAtOrigin } = remoteFixture()
+        const from = git(checkout, "rev-parse", "HEAD")
+        const to = landAtOrigin("tracked.md", "# successor\n")
+        git(checkout, "fetch", "-q", "origin", "main")
+        git(checkout, "config", "diff.renames", "true")
+        git(checkout, "mv", "bystander.md", "renamed.md")
+        const staged = git(checkout, "ls-files", "--stage", "--", "bystander.md", "renamed.md")
+        const expectedDirtyPaths = worktreeDirtyPaths(checkout)
+        git(checkout, "update-ref", "refs/heads/main", to, from)
+
+        const outcome = synchronizeCheckoutToCommit({
+          repoRoot: checkout,
+          ref: "refs/heads/main",
+          from,
+          to,
+          expectedDirtyPaths,
+          recovery: true,
+        })
+
+        expect(outcome).toMatchObject({ ok: true, kind: "synchronized", dirtyPaths: ["bystander.md", "renamed.md"] })
+        expect(git(checkout, "rev-parse", "HEAD")).toBe(to)
+        expect(git(checkout, "ls-files", "--stage", "--", "bystander.md", "renamed.md")).toBe(staged)
+        expect(git(checkout, "diff", "--cached", "--name-status", "--no-renames")).toBe(
+          "D\tbystander.md\nA\trenamed.md",
+        )
+        expect(existsSync(join(checkout, "bystander.md"))).toBe(false)
+        expect(readFileSync(join(checkout, "renamed.md"), "utf8")).toBe("# bystander\n")
+        expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# successor\n")
+      })
+
       // @failure A post-transition recovery refusal denies the checkout and ref changes that already happened.
       // @level l1 @consumer on-demand checkout recovery diagnostics @testonly none
       test("recovery reports an advanced ref honestly when post-transition index verification fails", async () => {

@@ -670,7 +670,12 @@ function proveNormalizedIndex(
   baseEnv?: NodeJS.ProcessEnv,
   recovery?: true,
 ): NormalizedIndexProof | undefined {
-  const delta = git(repoRoot, readonlyArgs(["diff", "--name-only", "-z", tip, index.tree, "--"]), undefined, baseEnv)
+  const delta = git(
+    repoRoot,
+    readonlyArgs(["diff", "--no-renames", "--name-only", "-z", tip, index.tree, "--"]),
+    undefined,
+    baseEnv,
+  )
   if (delta.status !== 0) throw new Error(`cannot read normalized index differences: ${gitDetail(delta)}`)
   const paths: CapturedPath[] = []
   const retained: { path: string; entry: string }[] = []
