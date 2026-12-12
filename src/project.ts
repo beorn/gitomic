@@ -515,20 +515,19 @@ export function worktreeDirtyPaths(
   options: DirtReadOptions = {},
 ): string[] {
   const source = worktreeSourcePaths(repoRoot, baseEnv)
-  let tracked = source.cached
-  if (source.head !== undefined) {
-    const preload = options.preloadIndex === false ? ["-c", "core.preloadIndex=false"] : []
-    // A rename dirties both its source and its destination.
-    const result = git(
-      repoRoot,
-      readonlyArgs([...preload, "diff", "--no-renames", "--name-only", "-z", "HEAD", "--"]),
-      undefined,
-      baseEnv,
-    )
-    if (result.status !== 0) throw new Error(`read tracked worktree dirt failed: ${gitDetail(result)}`)
-    tracked = nulPaths(result.stdout)
-  }
-  return [...new Set([...tracked, ...source.untracked])].sort()
+  if (source.head === undefined) return [...new Set([...source.cached, ...source.untracked])].sort()
+
+  const preload = options.preloadIndex === false ? ["-c", "core.preloadIndex=false"] : []
+  // A rename dirties both its source and its destination.
+  const diffPaths = ["--no-renames", "--name-only", "-z", source.head, "--"]
+  const tracked = git(repoRoot, readonlyArgs([...preload, "diff", ...diffPaths]), undefined, baseEnv)
+  if (tracked.status !== 0) throw new Error(`read tracked worktree dirt failed: ${gitDetail(tracked)}`)
+
+  // Reverting the working file to HEAD can hide a still-staged edit from the worktree diff.
+  const staged = git(repoRoot, readonlyArgs(["diff-index", "--cached", ...diffPaths]), undefined, baseEnv)
+  if (staged.status !== 0) throw new Error(`read staged worktree dirt failed: ${gitDetail(staged)}`)
+
+  return [...new Set([...nulPaths(tracked.stdout), ...nulPaths(staged.stdout), ...source.untracked])].sort()
 }
 
 export interface WorktreeByteDifference {
