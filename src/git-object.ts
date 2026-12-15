@@ -132,10 +132,12 @@ export function commitMeta(
   idents: { readonly author: Ident; readonly committer: Ident },
 ): CommitMeta {
   const trailers = new Map<string, string>()
-  const paragraphs = message.trimEnd().split(/\n[ \t]*\n/)
-  const finalParagraph = paragraphs.at(-1) ?? ""
-  const lines = finalParagraph.split("\n")
-  for (const line of lines) {
+  const finalParagraph =
+    message
+      .trimEnd()
+      .split(/\n[ \t]*\n/)
+      .at(-1) ?? ""
+  for (const line of finalParagraph.split("\n")) {
     const match = /^(Gitomic-(?:Writer|Instance|Seq|Actor|Actor-Session|Actor-Generation|Actor-Run)):(.*)$/.exec(line)
     if (match === null) continue
     const key = match[1] as string
@@ -167,7 +169,7 @@ export function commitMeta(
     oid,
     parent: parents[0] ?? null,
     parents,
-    trailers: paragraphs.length < 2 ? [] : callerTrailers(lines),
+    trailers: callerTrailers(message),
     message,
     writer,
     instance,
@@ -200,7 +202,10 @@ function isGeneratedTrailerParagraph(paragraph: string, instance: string | null,
  * Mirrors git's rule closely enough that an ordinary `fix: x` subject is never
  * read as a trailer.
  */
-function callerTrailers(lines: readonly string[]): Trailer[] {
+function callerTrailers(message: string): Trailer[] {
+  const paragraphs = message.trimEnd().split(/\n[ \t]*\n/)
+  if (paragraphs.length < 2) return []
+  const lines = (paragraphs.at(-1) ?? "").split("\n")
   const parsed: Trailer[] = []
   for (const line of lines) {
     const match = /^([A-Za-z0-9][A-Za-z0-9-]*):[ \t]?(.*)$/.exec(line)
