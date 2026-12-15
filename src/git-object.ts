@@ -132,12 +132,10 @@ export function commitMeta(
   idents: { readonly author: Ident; readonly committer: Ident },
 ): CommitMeta {
   const trailers = new Map<string, string>()
-  const finalParagraph =
-    message
-      .trimEnd()
-      .split(/\n[ \t]*\n/)
-      .at(-1) ?? ""
-  for (const line of finalParagraph.split("\n")) {
+  const paragraphs = message.trimEnd().split(/\n[ \t]*\n/)
+  const finalParagraph = paragraphs.at(-1) ?? ""
+  const lines = finalParagraph.split("\n")
+  for (const line of lines) {
     const match = /^(Gitomic-(?:Writer|Instance|Seq|Actor|Actor-Session|Actor-Generation|Actor-Run)):(.*)$/.exec(line)
     if (match === null) continue
     const key = match[1] as string
@@ -164,12 +162,12 @@ export function commitMeta(
   // the retired trailer was the only unambiguous carrier.
   const writer =
     trailers.get("Gitomic-Writer") ??
-    (isCurrentGeneratedCommit(message, instance, seq) && separator > 0 ? subject.slice(0, separator) : null)
+    (isGeneratedTrailerParagraph(finalParagraph, instance, seq) && separator > 0 ? subject.slice(0, separator) : null)
   return {
     oid,
     parent: parents[0] ?? null,
     parents,
-    trailers: callerTrailers(message),
+    trailers: paragraphs.length < 2 ? [] : callerTrailers(lines),
     message,
     writer,
     instance,
@@ -188,7 +186,11 @@ export function isCurrentGeneratedCommit(message: string, instance: string | nul
       .trimEnd()
       .split(/\n[ \t]*\n/)
       .at(-1) ?? ""
-  return instance !== null && seq !== null && !/^Gitomic-Writer:/m.test(lastParagraph)
+  return isGeneratedTrailerParagraph(lastParagraph, instance, seq)
+}
+
+function isGeneratedTrailerParagraph(paragraph: string, instance: string | null, seq: number | null): boolean {
+  return instance !== null && seq !== null && !/^Gitomic-Writer:/m.test(paragraph)
 }
 
 /**
@@ -198,10 +200,7 @@ export function isCurrentGeneratedCommit(message: string, instance: string | nul
  * Mirrors git's rule closely enough that an ordinary `fix: x` subject is never
  * read as a trailer.
  */
-function callerTrailers(message: string): Trailer[] {
-  const paragraphs = message.trimEnd().split(/\n[ \t]*\n/)
-  if (paragraphs.length < 2) return []
-  const lines = (paragraphs.at(-1) ?? "").split("\n")
+function callerTrailers(lines: readonly string[]): Trailer[] {
   const parsed: Trailer[] = []
   for (const line of lines) {
     const match = /^([A-Za-z0-9][A-Za-z0-9-]*):[ \t]?(.*)$/.exec(line)
