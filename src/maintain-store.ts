@@ -609,7 +609,7 @@ export type KeptStoreMaintenanceReasonOptions = Readonly<{
 
 /**
  * Whether a kept copy needs {@link maintainStore} before a command reads it, decided from directory listings and small
- * file reads, with no git process (hh 33853, @cto fcdc1e71). A missing or unreadable commit-graph chain, a
+ * file reads, with no git process. A missing or unreadable commit-graph chain, a
  * multi-pack-index fault, a pack count over the limit, or a loose backlog over its limit is a reason to maintain,
  * never a reason to skip. The answer names why, so a caller can say it.
  */

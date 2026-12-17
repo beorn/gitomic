@@ -155,9 +155,9 @@ describe("maintainStore", () => {
   test("packs one bounded batch of the loose objects a rail leaves behind, and loses none of them", async () => {
     const { repo } = await storeWithLooseRefs(2)
     // A rail writes one loose object per change and gc.auto=0 never packs them (hh 33875: the live km store reached
-    // 1,528,296). Git's own `loose-objects` task packs only the UNREACHABLE ones (hh 45811: an 8 ms no-op on 1.2M
-    // reachable loose objects), so a pass packs a bounded batch BY NAME and deletes the copies it packed; a backlog
-    // drains across passes (@cto) instead of one long pass that no bound can fit. An unreferenced blob is written
+    // 1,528,296). Git's own `loose-objects` task packs only the UNREACHABLE ones (an 8 ms no-op on 1.2M reachable
+    // loose objects), so a pass packs a bounded batch BY NAME and deletes the copies it packed; a backlog drains
+    // across passes instead of one long pass that no bound can fit. An unreferenced blob is written
     // too: nothing here prunes, so it survives.
     const dangling: string[] = []
     for (let index = 0; index < 12; index++) {
@@ -215,7 +215,7 @@ describe("maintainStore", () => {
   test("many large packs and one small one fold nothing: the gate counts the packs a pass would fold, never the total", async () => {
     const { repo } = await storeWithLooseRefs(2)
     // A kept copy holds the fetch packs it has accumulated; they are all larger than the fold's budget. A gate on the
-    // TOTAL pack count would run a pass at every upkeep that selects none of them (@cto) and fold nothing, forever.
+    // TOTAL pack count would run a pass at every upkeep that selects none of them and fold nothing, forever.
     const batchBytes = 2_048
     await writePackOfBlobs(repo, 1, 100_000)
     await writePackOfBlobs(repo, 1, 100_000)
