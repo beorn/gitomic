@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import fs from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 
 import { GitTimeout } from "./errors.ts"
 import { syncDirectory } from "./durable.ts"
@@ -176,6 +177,8 @@ async function openKept(
  * store's OWN config once and writes only a value that differs, so a guarded remote costs one git call on later
  * opens.
  *
+ * `fetch.unpackLimit=1` makes every fetch land as one pack, which the unindexed-pack rule then maintains.
+ *
  * gc stays off here; maintenance belongs to the owner: km daemon on the kept copy, state-authority-pack on origin
  * (hh 28530). Both call `maintainStore` (maintain-store.ts): a non-pruning commit-graph write and pack-refs,
  * without which every fetch and push parses one commit per ref.
@@ -184,6 +187,7 @@ const KEPT_STORE_GC_GUARDS = [
   ["gc.auto", "0"],
   ["gc.pruneExpire", "never"],
   ["maintenance.auto", "false"],
+  ["fetch.unpackLimit", "1"],
 ] as const
 
 async function guardKeptStore(source: string, repo: string, timeoutMs: number): Promise<void> {
@@ -265,6 +269,171 @@ function sweepAbandonedBuilds(cacheDir: string): void {
     if (pid === process.pid || processExists(pid)) continue
     fs.rmSync(join(cacheDir, entry), { recursive: true, force: true })
   }
+}
+
+/** How many copies one sweep inspects, so a URL open never stalls on a large cache. */
+export const KEPT_COPY_SWEEP_LIMIT = 16
+
+/** Each copy's commit proof stops after this; a copy past it is kept. */
+export const KEPT_COPY_SWEEP_PROOF_TIMEOUT_MS = 30_000
+
+const KEPT_REPOSITORY_NAME = /^[0-9a-f]{64}\.git$/u
+const LEASE_REJECTIONS_JOURNAL = /^lease-rejections\..*\.jsonl$/u
+/** Written under a kept copy's own `gitomic/`, beside its journals, once a sweep has decided not to remove it. */
+const UNPUBLISHED_COMMITS = "unpublished-commits"
+const UNPROVEN_COMMITS = "sweep-unproven"
+
+/** Remove kept copies whose `file://` source folder no longer exists, when each holds no unpublished commit. */
+export async function sweepDeadKeptCopies(cacheDir: string, report: (line: string) => void): Promise<void> {
+  let entries: string[]
+  try {
+    entries = fs.readdirSync(cacheDir)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return // the cache directory is gone: nothing to sweep
+    throw error
+  }
+  let removed = 0
+  let inspected = 0
+  for (const entry of entries) {
+    if (!KEPT_REPOSITORY_NAME.test(entry)) continue
+    if (inspected >= KEPT_COPY_SWEEP_LIMIT) break
+    inspected += 1
+    const repo = join(cacheDir, entry)
+    const source = readKeptOriginUrl(repo)
+    if (source === undefined || !source.startsWith("file://")) continue
+    let folder: string
+    try {
+      folder = fileURLToPath(source)
+    } catch {
+      continue // not a URL fileURLToPath can name: this sweep cannot prove the folder gone, so it touches nothing
+    }
+    if (fs.existsSync(folder)) continue
+    const annotations = join(repo, "gitomic")
+    if (fs.existsSync(join(annotations, UNPUBLISHED_COMMITS)) || fs.existsSync(join(annotations, UNPROVEN_COMMITS))) {
+      continue
+    }
+    if (holdsLeaseRejections(annotations)) continue
+    if (KEPT_COPY_LOCKS.some((lock) => fs.existsSync(join(repo, lock)))) continue
+    const proof = await unreachableCommits(repo)
+    if ("problem" in proof) {
+      annotate(annotations, UNPROVEN_COMMITS, proof.problem)
+      report(
+        `gitomic: kept copy ${repo} left in place: its source ${folder} is gone, and the commit proof failed: ${proof.problem}\n`,
+      )
+      continue
+    }
+    if (proof.commits > 0) {
+      annotate(
+        annotations,
+        UNPUBLISHED_COMMITS,
+        `${proof.commits} commit${proof.commits === 1 ? "" : "s"} reachable from no ref`,
+      )
+      report(
+        `gitomic: kept copy ${repo} left in place: its source ${folder} is gone but the copy holds ` +
+          `${proof.commits} unpublished commit${proof.commits === 1 ? "" : "s"}\n`,
+      )
+      continue
+    }
+    try {
+      fs.rmSync(repo, { recursive: true, force: true })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue // another sweep removed it first
+      throw error
+    }
+    removed += 1
+  }
+  if (removed > 0) {
+    report(`gitomic: removed ${removed} kept cop${removed === 1 ? "y" : "ies"} whose file:// source folder is gone\n`)
+  }
+}
+
+/** Lock files a maintainer holds while it runs; a copy with one is in use and left alone. */
+const KEPT_COPY_LOCKS = [
+  "config.lock",
+  "packed-refs.lock",
+  join("objects", "pack", "multi-pack-index.lock"),
+  join("objects", "info", "commit-graphs", "commit-graph-chain.lock"),
+] as const
+
+/** The origin a kept copy records, read from its own config without a git process. */
+function readKeptOriginUrl(repo: string): string | undefined {
+  let text: string
+  try {
+    text = fs.readFileSync(join(repo, "config"), "utf8")
+  } catch {
+    // silent-fallback-allow: an unreadable config answers "cannot judge", and the caller's only use is to keep the copy.
+    return undefined
+  }
+  let inOrigin = false
+  for (const raw of text.split("\n")) {
+    const line = raw.trim()
+    if (line.startsWith("[")) {
+      inOrigin = /^\[remote\s+"origin"\]$/iu.test(line)
+      continue
+    }
+    if (!inOrigin) continue
+    const match = /^url\s*=\s*(.*)$/iu.exec(line)
+    if (match?.[1] !== undefined) return match[1].trim()
+  }
+  return undefined
+}
+
+/** Whether the copy holds a `lease-rejections` journal; an unlistable one counts as held. */
+function holdsLeaseRejections(annotations: string): boolean {
+  let names: string[]
+  try {
+    names = fs.readdirSync(annotations)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false
+    return true // silent-fallback-allow: a journal that cannot be listed is treated as present, so the copy is kept.
+  }
+  return names.some((name) => LEASE_REJECTIONS_JOURNAL.test(name))
+}
+
+/** Record a sweep decision under the copy's `gitomic/`, so the proof is not paid twice. */
+function annotate(annotations: string, name: string, detail: string): void {
+  fs.mkdirSync(annotations, { recursive: true })
+  fs.writeFileSync(join(annotations, name), `${detail}\n`)
+}
+
+/** The commits no ref reaches: every commit object, against the commits `rev-list --all` reaches. */
+async function unreachableCommits(repo: string): Promise<{ commits: number } | { problem: string }> {
+  let all
+  try {
+    all = await runGit(
+      ["--git-dir", repo, "cat-file", "--batch-all-objects", "--unordered", "--batch-check=%(objecttype)"],
+      { timeoutMs: KEPT_COPY_SWEEP_PROOF_TIMEOUT_MS },
+    )
+  } catch (error) {
+    if (error instanceof GitTimeout)
+      return {
+        problem: `git cat-file --batch-all-objects did not finish within ${KEPT_COPY_SWEEP_PROOF_TIMEOUT_MS} ms`,
+      }
+    throw error
+  }
+  if (all.code !== 0) return { problem: `git cat-file --batch-all-objects exited ${all.code}` }
+  const commits = all.stdout
+    .toString("utf8")
+    .split("\n")
+    .filter((line) => line === "commit").length
+  let reachable
+  try {
+    reachable = await runGit(["--git-dir", repo, "rev-list", "--all", "--count"], {
+      timeoutMs: KEPT_COPY_SWEEP_PROOF_TIMEOUT_MS,
+    })
+  } catch (error) {
+    if (error instanceof GitTimeout)
+      return { problem: `git rev-list --all --count did not finish within ${KEPT_COPY_SWEEP_PROOF_TIMEOUT_MS} ms` }
+    throw error
+  }
+  if (reachable.code !== 0) return { problem: `git rev-list --all --count exited ${reachable.code}` }
+  const printed = reachable.stdout.toString("utf8").trim()
+  const count = Number(printed)
+  if (!/^\d+$/u.test(printed) || !Number.isSafeInteger(count)) {
+    return { problem: `git rev-list --all --count printed ${JSON.stringify(printed)}` }
+  }
+  if (commits < count) return { problem: `${commits} commit objects but ${count} reachable commits` }
+  return { commits: commits - count }
 }
 
 /**

@@ -162,7 +162,9 @@ export {
 } from "./repository.ts"
 export {
   GRAPH_LAYER_GRACE,
+  KEPT_STORE_LOOSE_OBJECT_LIMIT,
   KEPT_STORE_UNINDEXED_PACK_LIMIT,
+  type KeptStoreMaintenanceReasonOptions,
   keptStoreMaintenanceReason,
   MAINTAIN_STORE_TIMEOUT_MS,
   maintainStore,

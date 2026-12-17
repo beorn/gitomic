@@ -11,9 +11,9 @@ import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
 import { execFile } from "node:child_process"
 import fs from "node:fs"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { promisify } from "node:util"
 
@@ -144,40 +144,41 @@ describe("keptStoreMaintenanceReason decides from files alone, at both edges (#3
   })
 })
 
-describe("the gitomic CLI maintains its kept copy before a command reads it (#33853)", () => {
-  async function workspace() {
-    const fresh = await store()
-    for (let index = 1; index <= 3; index += 1) await addPack(fresh.repo, index)
-    const dir = await mkdtemp(join(tmpdir(), "gitomic-kept-33853-"))
-    cleanups.push(() => rm(dir, { recursive: true, force: true }))
-    const url = pathToFileURL(fresh.repo).href
-    const cacheDir = join(dir, "kept")
-    const kept = join(cacheDir, `${createHash("sha256").update(url).digest("hex")}.git`)
-    const log = () =>
-      promisify(execFile)(
-        "bun",
-        [fileURLToPath(new URL("../src/bin.ts", import.meta.url)), "log", `${url}#main`, "-n", "1"],
-        {
-          env: { ...process.env, GITOMIC_CACHE_DIR: cacheDir, GIT_TERMINAL_PROMPT: "0" },
-          encoding: "utf8",
-        },
-      ).then(
-        (result) => ({ code: 0, stdout: result.stdout, stderr: result.stderr }),
-        (error: { code?: number; stdout?: string; stderr?: string }) => ({
-          code: error.code ?? -1,
-          stdout: error.stdout ?? "",
-          stderr: error.stderr ?? "",
-        }),
-      )
-    return { origin: fresh.repo, kept, log }
-  }
+async function workspace() {
+  const fresh = await store()
+  for (let index = 1; index <= 3; index += 1) await addPack(fresh.repo, index)
+  const dir = await mkdtemp(join(tmpdir(), "gitomic-kept-33853-"))
+  cleanups.push(() => rm(dir, { recursive: true, force: true }))
+  const url = pathToFileURL(fresh.repo).href
+  const cacheDir = join(dir, "kept")
+  const kept = join(cacheDir, `${createHash("sha256").update(url).digest("hex")}.git`)
+  const log = () =>
+    promisify(execFile)(
+      "bun",
+      [fileURLToPath(new URL("../src/bin.ts", import.meta.url)), "log", `${url}#main`, "-n", "1"],
+      {
+        env: { ...process.env, GITOMIC_CACHE_DIR: cacheDir, GIT_TERMINAL_PROMPT: "0" },
+        encoding: "utf8",
+      },
+    ).then(
+      (result) => ({ code: 0, stdout: result.stdout, stderr: result.stderr }),
+      (error: { code?: number; stdout?: string; stderr?: string }) => ({
+        code: error.code ?? -1,
+        stdout: error.stdout ?? "",
+        stderr: error.stderr ?? "",
+      }),
+    )
+  return { origin: fresh.repo, kept, log }
+}
 
+describe("the gitomic CLI maintains its kept copy before a command reads it (#33853)", () => {
   test("a new kept copy is maintained on first read; a current one is left alone; the origin is never touched", async () => {
     const { origin, kept, log } = await workspace()
     const first = await log()
     expect(first).toMatchObject({ code: 0, stderr: "" })
     expect(first.stdout).toMatch(/^[0-9a-f]{40} pack 3\n$/u)
     expect(keptStoreMaintenanceReason(kept)).toBeUndefined()
+    expect(fs.readFileSync(join(kept, "config"), "utf8")).toMatch(/\[fetch\][\s\S]*unpacklimit\s*=\s*1/iu)
     const chain = join(kept, "objects", "info", "commit-graphs", "commit-graph-chain")
     const stamp = fs.statSync(chain).mtimeMs
     const second = await log()
@@ -223,5 +224,52 @@ describe("the gitomic CLI maintains its kept copy before a command reads it (#33
       [...before.filter((name) => name !== "multi-pack-index"), "multi-pack-index.lock"].sort(),
     )
     expect(fs.readFileSync(join(pack, "multi-pack-index.lock"), "utf8")).toBe("")
+  }, 60_000)
+})
+
+describe("the kept-copy sweep removes only copies whose local source is gone (#45811)", () => {
+  /** A copy exactly as a clone leaves it: a bare repository, named by its source, with that source as origin. */
+  async function copyOf(cacheDir: string, source: string): Promise<string> {
+    const repo = join(cacheDir, `${createHash("sha256").update(source).digest("hex")}.git`)
+    await mkdir(repo, { recursive: true })
+    await git(repo, "init", "--bare", "--quiet")
+    await git(repo, "config", "remote.origin.url", source)
+    return repo
+  }
+
+  test("gone source removed; a live source, a remote address, an unreachable commit and a journal all stay", async () => {
+    const { kept, log } = await workspace()
+    const cacheDir = dirname(kept)
+    expect((await log()).code).toBe(0)
+
+    const gone = await mkdtemp(join(tmpdir(), "gitomic-gone-"))
+    cleanups.push(() => rm(gone, { recursive: true, force: true }))
+    const dead = await copyOf(cacheDir, pathToFileURL(join(gone, "source.git")).href)
+
+    const remote = await copyOf(cacheDir, "https://example.invalid/never/fetched.git")
+
+    const unpublishedDir = await mkdtemp(join(tmpdir(), "gitomic-unpublished-"))
+    cleanups.push(() => rm(unpublishedDir, { recursive: true, force: true }))
+    const unpublished = await copyOf(cacheDir, pathToFileURL(join(unpublishedDir, "source.git")).href)
+    const tree = await gitWithInput(unpublished, "", "mktree")
+    const commit = await git(unpublished, "commit-tree", tree, "-m", "never pushed")
+
+    const journalledDir = await mkdtemp(join(tmpdir(), "gitomic-journal-"))
+    cleanups.push(() => rm(journalledDir, { recursive: true, force: true }))
+    const journalled = await copyOf(cacheDir, pathToFileURL(join(journalledDir, "source.git")).href)
+    await mkdir(join(journalled, "gitomic"), { recursive: true })
+    await writeFile(join(journalled, "gitomic", "lease-rejections.2026-12-17.jsonl"), "{}\n")
+
+    const swept = await log()
+    expect(swept.code).toBe(0)
+    expect(swept.stderr).toContain("gitomic: removed 1 kept copy whose file:// source folder is gone")
+
+    expect(fs.existsSync(dead)).toBe(false)
+    expect(fs.existsSync(kept)).toBe(true)
+    expect(fs.existsSync(remote)).toBe(true)
+    expect(fs.existsSync(unpublished)).toBe(true)
+    expect(fs.existsSync(join(unpublished, "objects", commit.slice(0, 2), commit.slice(2)))).toBe(true)
+    expect(fs.existsSync(join(unpublished, "gitomic", "unpublished-commits"))).toBe(true)
+    expect(fs.existsSync(journalled)).toBe(true)
   }, 60_000)
 })

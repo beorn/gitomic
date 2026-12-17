@@ -25,7 +25,12 @@ import {
 } from "node:fs"
 import { dirname, join } from "node:path"
 import { afterEach, describe, expect, test, vi } from "vitest"
-import { MAINTAIN_STORE_TIMEOUT_MS, maintainStore } from "../src/index.js"
+import {
+  KEPT_STORE_LOOSE_OBJECT_LIMIT,
+  MAINTAIN_STORE_TIMEOUT_MS,
+  keptStoreMaintenanceReason,
+  maintainStore,
+} from "../src/index.js"
 import { appendEmptyHistory, createBareRepo, git, gitWithInput } from "./helpers/git.js"
 
 const cleanups: (() => Promise<void>)[] = []
@@ -147,38 +152,54 @@ describe("maintainStore", () => {
     for (const line of before) expect(after).toContain(line)
   })
 
-  test("packs one batch of the loose objects a rail leaves behind, and loses none of them", async () => {
+  test("packs one bounded batch of the loose objects a rail leaves behind, and loses none of them", async () => {
     const { repo } = await storeWithLooseRefs(2)
     // A rail writes one loose object per change and gc.auto=0 never packs them (hh 33875: the live km store reached
-    // 1,528,296). Git's loose-objects task packs ONE batch per pass, so a backlog drains across passes (@cto) instead
-    // of one long pass that no bound can fit. An unreferenced blob is written too: no task here prunes, so it survives.
+    // 1,528,296). Git's own `loose-objects` task packs only the UNREACHABLE ones (hh 45811: an 8 ms no-op on 1.2M
+    // reachable loose objects), so a pass packs a bounded batch BY NAME and deletes the copies it packed; a backlog
+    // drains across passes (@cto) instead of one long pass that no bound can fit. An unreferenced blob is written
+    // too: nothing here prunes, so it survives.
     const dangling: string[] = []
     for (let index = 0; index < 12; index++) {
       dangling.push((await gitWithInput(repo, String(index), "hash-object", "-w", "--stdin")).trim())
     }
-    await git(repo, "config", "maintenance.loose-objects.batchSize", "5")
     const looseBefore = await looseCount(repo)
     const packedBefore = await packedCount(repo)
     const objectsBefore = await objectCount(repo)
     expect(looseBefore).toBeGreaterThanOrEqual(12)
 
-    const first = await maintainStore(repo, { looseObjectsMin: 10 })
+    const first = await maintainStore(repo, { looseObjectsMin: 10, loosePackBatch: 5 })
 
     expect(first).toMatchObject({ outcome: "maintained", repo })
     if (first.outcome !== "maintained") throw new Error("unreachable")
     expect(first.looseObjectsMs).toBeGreaterThanOrEqual(0)
-    // One batch packed; its loose copies are deleted by the NEXT pass's first step, not this one's.
+    // One batch packed, and the copies it packed are deleted in the same pass.
     expect(await packedCount(repo)).toBeGreaterThan(packedBefore)
     const looseAfterFirst = await looseCount(repo)
+    expect(looseAfterFirst).toBeLessThan(looseBefore)
 
-    const second = await maintainStore(repo, { looseObjectsMin: 10 })
+    const second = await maintainStore(repo, { looseObjectsMin: 10, loosePackBatch: 5 })
     expect(second).toMatchObject({ outcome: "maintained", repo })
-    // The backlog drains: pass two deletes the first batch's loose copies and packs another batch.
+    // The backlog drains: pass two packs another batch, and the tail is still loose.
     expect(await looseCount(repo)).toBeLessThan(looseAfterFirst)
     expect(await looseCount(repo)).toBeGreaterThan(0)
 
     expect(await objectCount(repo)).toBe(objectsBefore)
     for (const object of dangling) expect((await git(repo, "cat-file", "-e", object)).trim()).toBe("")
+  })
+
+  test("keptStoreMaintenanceReason names a loose backlog at its limit, counted only until the limit", async () => {
+    const { repo } = await storeWithLooseRefs(2)
+    expect((await maintainStore(repo)).outcome).toBe("maintained")
+    for (let index = 1; index <= 5; index++) {
+      await gitWithInput(repo, `loose ${index}`, "hash-object", "-w", "--stdin")
+    }
+    const loose = await looseCount(repo)
+    expect(keptStoreMaintenanceReason(repo, { looseObjectsMin: loose + 1 })).toBeUndefined()
+    expect(keptStoreMaintenanceReason(repo, { looseObjectsMin: loose })).toBe(
+      `at least ${loose} loose objects (limit ${loose})`,
+    )
+    expect(keptStoreMaintenanceReason(repo, { looseObjectsMin: 2 })).toBe("at least 2 loose objects (limit 2)")
   })
 
   test("a store below the loose threshold is left alone: no pack is rewritten for a handful of objects", async () => {

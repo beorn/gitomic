@@ -49,6 +49,7 @@ import {
 } from "./index.ts"
 import { putPrecondition, readTextFile } from "./checkout-edits.ts"
 import { WholeFileReplaceError } from "./edits.ts"
+import { sweepDeadKeptCopies } from "./repository.ts"
 import { inKeptSession } from "./shell.ts"
 import { decodeUtf8 } from "./utf8.ts"
 import { invalidTreePathReason, isPublicPath } from "./path.ts"
@@ -1785,6 +1786,10 @@ async function openAddressFor(address: string, { backend, cacheDir, stderr }: Ad
   if (!remote) return local
   // Given a kept-copy directory, a refusal to open it (unwritable, foreign or non-bare) propagates:
   // never a silent fall back to a temporary clone.
+  if (cacheDir !== undefined) {
+    // Sweep before the open, so a copy whose source vanished is named by the clone that follows.
+    await sweepDeadKeptCopies(cacheDir, (line) => (stderr ?? process.stderr).write(line))
+  }
   const repository = await openRemoteRepository(repo, cacheDir === undefined ? {} : { cacheDir })
   if (cacheDir !== undefined) await maintainKeptCopy(repository.repo, stderr ?? process.stderr)
   return { ...repository, ref, url: repo, [Symbol.dispose]: () => repository[Symbol.dispose]() }

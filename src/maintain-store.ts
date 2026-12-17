@@ -65,13 +65,12 @@ export const MAINTAIN_STORE_PACK_REFS_ARGS = ["pack-refs", "--all"] as const
  * just made.
  */
 export const MAINTAIN_STORE_MULTI_PACK_INDEX_ARGS = ["multi-pack-index", "write", "--no-progress"] as const
-/**
- * Git's own loose-objects task, and only that task: it repacks one batch of loose objects into a new `loose-` pack
- * (50,000 by default, `maintenance.loose-objects.batchSize`) after deleting the loose copies a pack already holds.
- * `--task=` names the one job, so no other maintenance task (gc, prune, expire, incremental-repack) can run from here
- * because of a store's config.
- */
-export const MAINTAIN_STORE_LOOSE_OBJECTS_ARGS = ["maintenance", "run", "--task=loose-objects", "--quiet"] as const
+/** Pack one batch of loose objects by name; git's own task packs only the unreachable ones. */
+export const MAINTAIN_STORE_LOOSE_PACK_ARGS = ["pack-objects", "--quiet"] as const
+/** Delete the loose copies of objects a pack holds. */
+export const MAINTAIN_STORE_PRUNE_PACKED_ARGS = ["prune-packed", "--quiet"] as const
+/** One pass packs at most this many loose objects. */
+export const MAINTAIN_STORE_LOOSE_PACK_BATCH = 50_000
 /**
  * Run the task only once this many objects are loose. git's own `gc.auto` default, so a store that keeps up pays
  * nothing: below it, a pass would mint a new pack for a handful of objects and charge every caller for it.
@@ -170,6 +169,8 @@ export type MaintainStoreOptions = Readonly<{
    * or an owner with a different write rate may set another, and 0 runs it every pass.
    */
   looseObjectsMin?: number
+  /** How many loose objects one pass packs. Defaults to {@link MAINTAIN_STORE_LOOSE_PACK_BATCH}. */
+  loosePackBatch?: number
   /**
    * The size budget for the midx repack, in bytes. Defaults to {@link MAINTAIN_STORE_MIDX_REPACK_BATCH_BYTES}; a test
    * picks a smaller one so a handful of tiny packs is already "small" against it.
@@ -220,6 +221,28 @@ async function git(repo: string, step: Step, args: readonly string[], timeoutMs:
   return result.stdout.toString("utf8")
 }
 
+/** One bounded git command that reads its object names from stdin. */
+async function gitWithInput(
+  repo: string,
+  step: Step,
+  input: string,
+  args: readonly string[],
+  timeoutMs: number,
+): Promise<string> {
+  let result
+  try {
+    result = await runGit(["--git-dir", repo, ...args], { timeoutMs, input })
+  } catch (error) {
+    if (error instanceof GitTimeout) throw new StepFailed(step, "timeout", error.message)
+    throw error
+  }
+  if (result.code !== 0) {
+    const detail = result.stderr.toString("utf8").trim()
+    throw new StepFailed(step, result.code, `git ${args.join(" ")} exited ${result.code}${detail ? `: ${detail}` : ""}`)
+  }
+  return result.stdout.toString("utf8")
+}
+
 /** The layers the store's commit-graph chain lists, or the reason it does not check out. */
 function readChain(repo: string): { layers: number } | { problem: string } {
   const directory = join(repo, "objects", "info", "commit-graphs")
@@ -251,6 +274,10 @@ export async function maintainStore(repo: string, options: MaintainStoreOptions 
   const looseObjectsMin = options.looseObjectsMin ?? MAINTAIN_STORE_LOOSE_OBJECTS_MIN
   if (!(Number.isSafeInteger(looseObjectsMin) && looseObjectsMin >= 0)) {
     throw new RangeError(`maintainStore looseObjectsMin must be a whole number >= 0, got ${String(looseObjectsMin)}`)
+  }
+  const loosePackBatch = options.loosePackBatch ?? MAINTAIN_STORE_LOOSE_PACK_BATCH
+  if (!(Number.isSafeInteger(loosePackBatch) && loosePackBatch > 0)) {
+    throw new RangeError(`maintainStore loosePackBatch must be a whole number > 0, got ${String(loosePackBatch)}`)
   }
   const midxRepackBatchBytes = options.midxRepackBatchBytes ?? MAINTAIN_STORE_MIDX_REPACK_BATCH_BYTES
   if (!(Number.isSafeInteger(midxRepackBatchBytes) && midxRepackBatchBytes > 0)) {
@@ -285,12 +312,23 @@ export async function maintainStore(repo: string, options: MaintainStoreOptions 
         .filter(Boolean)
       return { outcome: "empty", repo, refs: refs.length }
     }
-    // The loose-objects task first, so the index and the graph below cover the pack it makes.
+    // The loose batch first, so the index and the graph below cover the pack it makes.
     const loose = await countLooseObjects(repo, timeoutMs)
     if (loose >= looseObjectsMin) {
       const looseStart = performance.now()
       try {
-        await git(repo, "loose-objects", MAINTAIN_STORE_LOOSE_OBJECTS_ARGS, timeoutMs)
+        const batch = looseObjectBatch(repo, loosePackBatch)
+        if ("problem" in batch) throw new StepFailed("probe", 0, batch.problem)
+        if (batch.length > 0) {
+          await gitWithInput(
+            repo,
+            "loose-objects",
+            `${batch.join("\n")}\n`,
+            [...MAINTAIN_STORE_LOOSE_PACK_ARGS, join(repo, "objects", "pack", "pack")],
+            timeoutMs,
+          )
+          await git(repo, "loose-objects", MAINTAIN_STORE_PRUNE_PACKED_ARGS, timeoutMs)
+        }
       } finally {
         looseObjectsMs = performance.now() - looseStart
       }
@@ -372,6 +410,38 @@ export async function maintainStore(repo: string, options: MaintainStoreOptions 
   }
 }
 
+/** How many objects the store holds loose, counting only until `limit`, from directory listings only. */
+function countLooseObjectsUpTo(repo: string, limit: number): { count: number } | { problem: string } {
+  const objects = join(repo, "objects")
+  let directories: string[]
+  try {
+    directories = fs.readdirSync(objects)
+  } catch (error) {
+    return {
+      problem: `no readable object directory at ${objects}: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  let count = 0
+  for (const directory of directories) {
+    if (!/^[0-9a-f]{2}$/u.test(directory)) continue
+    let names: string[]
+    try {
+      names = fs.readdirSync(join(objects, directory))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue // removed mid-listing: the next count sees it
+      return {
+        problem: `cannot list loose objects at ${join(objects, directory)}: ${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+    for (const name of names) {
+      if (!LOOSE_OBJECT_NAME.test(name)) continue
+      count += 1
+      if (count >= limit) return { count }
+    }
+  }
+  return { count }
+}
+
 /** How many packs the store holds, or why its pack directory cannot be listed. */
 function countPacks(repo: string): number | string {
   const directory = join(repo, "objects", "pack")
@@ -380,6 +450,38 @@ function countPacks(repo: string): number | string {
   } catch (error) {
     return `no readable pack directory at ${directory}: ${error instanceof Error ? error.message : String(error)}`
   }
+}
+
+/** Up to `limit` loose object names to pack in this pass. */
+function looseObjectBatch(repo: string, limit: number): string[] | { problem: string } {
+  const objects = join(repo, "objects")
+  let directories: string[]
+  try {
+    directories = fs.readdirSync(objects)
+  } catch (error) {
+    return {
+      problem: `no readable object directory at ${objects}: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  const batch: string[] = []
+  for (const directory of directories) {
+    if (!/^[0-9a-f]{2}$/u.test(directory)) continue
+    let names: string[]
+    try {
+      names = fs.readdirSync(join(objects, directory))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue // removed mid-listing: the next pass sees it
+      return {
+        problem: `cannot list loose objects at ${join(objects, directory)}: ${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+    for (const name of names) {
+      if (!LOOSE_OBJECT_NAME.test(name)) continue
+      batch.push(`${directory}${name}`)
+      if (batch.length >= limit) return batch
+    }
+  }
+  return batch
 }
 
 /** How many objects the store holds loose, or a refusal naming what git printed instead of a count. */
@@ -493,14 +595,39 @@ function forgetMultiPackIndex(repo: string): void {
  */
 export const KEPT_STORE_UNINDEXED_PACK_LIMIT = 32
 
+/** The loose-object count that puts a kept copy in front of `maintainStore`: the number its task already uses. */
+export const KEPT_STORE_LOOSE_OBJECT_LIMIT = MAINTAIN_STORE_LOOSE_OBJECTS_MIN
+
+/** The names git writes for a loose object. */
+const LOOSE_OBJECT_NAME = /^(?:[0-9a-f]{38}|[0-9a-f]{62})$/u
+
+/** The reason's own knobs, for a test or an owner that keeps up differently. */
+export type KeptStoreMaintenanceReasonOptions = Readonly<{
+  /** The loose-object count that is a reason to maintain. Defaults to {@link KEPT_STORE_LOOSE_OBJECT_LIMIT}. */
+  looseObjectsMin?: number
+}>
+
 /**
- * Whether a kept copy needs {@link maintainStore} before a command reads it, decided from one directory listing and two
- * small file reads, with no git process (hh 33853, @cto fcdc1e71). A missing or unreadable commit-graph chain or
- * multi-pack-index is a reason to maintain, never a reason to skip. The answer names why, so a caller can say it.
+ * Whether a kept copy needs {@link maintainStore} before a command reads it, decided from directory listings and small
+ * file reads, with no git process (hh 33853, @cto fcdc1e71). A missing or unreadable commit-graph chain, a
+ * multi-pack-index fault, a pack count over the limit, or a loose backlog over its limit is a reason to maintain,
+ * never a reason to skip. The answer names why, so a caller can say it.
  */
-export function keptStoreMaintenanceReason(repo: string): string | undefined {
+export function keptStoreMaintenanceReason(
+  repo: string,
+  options: KeptStoreMaintenanceReasonOptions = {},
+): string | undefined {
+  const looseObjectsMin = options.looseObjectsMin ?? KEPT_STORE_LOOSE_OBJECT_LIMIT
+  if (!(Number.isSafeInteger(looseObjectsMin) && looseObjectsMin > 0)) {
+    throw new RangeError(
+      `keptStoreMaintenanceReason looseObjectsMin must be a whole number > 0, got ${String(looseObjectsMin)}`,
+    )
+  }
   const chain = readChain(repo)
   if ("problem" in chain) return chain.problem
+  const loose = countLooseObjectsUpTo(repo, looseObjectsMin)
+  if ("problem" in loose) return loose.problem
+  if (loose.count >= looseObjectsMin) return `at least ${loose.count} loose objects (limit ${looseObjectsMin})`
   const packs = countPacks(repo)
   if (typeof packs === "string") return packs
   // All objects loose: there is nothing to index (maintainStore skips the index there too).
