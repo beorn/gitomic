@@ -9,7 +9,7 @@
 
 import { execFile, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises"
 import fs from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -486,6 +486,28 @@ describe("a kept remote repository", () => {
     } finally {
       await rm(join(cacheDir, ".."), { recursive: true, force: true })
       await rm(`${fixture.repo}.moved`, { recursive: true, force: true })
+      await fixture.cleanup()
+    }
+  })
+
+  test("an open removes a stale pack temporary a killed child left, and keeps one a live writer may hold", async () => {
+    const fixture = await createBareRepo()
+    const cacheDir = join(await mkdtemp(join(tmpdir(), "gitomic-kept-pack-")), "remotes")
+    try {
+      const source = pathToFileURL(fixture.repo).href
+      const first = await openRemoteRepository(source, { cacheDir })
+      first[Symbol.dispose]()
+      const stale = join(first.repo, "objects", "pack", "tmp_pack_stale")
+      const fresh = join(first.repo, "objects", "pack", "tmp_pack_fresh")
+      await writeFile(stale, "stale")
+      await writeFile(fresh, "fresh")
+      await utimes(stale, new Date(Date.now() - 7_200_000), new Date(Date.now() - 7_200_000))
+      const second = await openRemoteRepository(source, { cacheDir })
+      second[Symbol.dispose]()
+      expect(fs.existsSync(stale)).toBe(false)
+      expect(fs.existsSync(fresh)).toBe(true)
+    } finally {
+      await rm(join(cacheDir, ".."), { recursive: true, force: true })
       await fixture.cleanup()
     }
   })

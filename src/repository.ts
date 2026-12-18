@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url"
 
 import { GitTimeout } from "./errors.ts"
 import { syncDirectory } from "./durable.ts"
+import { sweepAbandonedPackTemporaries } from "./pack-temporaries.ts"
 import { runGit } from "./shell.ts"
 
 /** One owned object repository shared by existing Store and Reader handles. */
@@ -159,6 +160,7 @@ async function openKept(
   }
   await assertKeptOrigin(source, repo, timeoutMs)
   await guardKeptStore(source, repo, timeoutMs)
+  sweepAbandonedPackTemporaries(repo)
   return {
     repo,
     remote: "origin",
