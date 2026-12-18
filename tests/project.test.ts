@@ -1048,11 +1048,12 @@ describe("gitomic project and checkout synchronization", () => {
       expect(outcome).toEqual({ ok: true, kind: "bare" })
     })
 
-    test("sync projection uses an exact caller environment and preserves its private scratch index", () => {
+    test("sync projection uses an exact caller environment and changes nothing it was not given", () => {
       const { checkout, landAtOrigin } = remoteFixture()
       const to = landAtOrigin("tracked.md", "# environment projection\n")
       git(checkout, "fetch", "-q", "origin", "main")
       git(checkout, "update-ref", "refs/heads/main", to)
+      git(checkout, "read-tree", "--reset", "-u", to)
       writeFileSync(join(checkout, "unrelated.md"), "keep me\n")
       vi.stubEnv("GITOMIC_SYNTHETIC_SECRET", "synthetic-private-value")
       const spawned = vi.mocked(spawnSync)
@@ -1072,10 +1073,10 @@ describe("gitomic project and checkout synchronization", () => {
         from: to,
         to,
         ref: "refs/heads/main",
-        expectedDirtyPaths: ["tracked.md", "unrelated.md"],
+        expectedDirtyPaths: ["unrelated.md"],
         baseEnv,
       })
-      expect(outcome).toMatchObject({ ok: true, kind: "synchronized", dirtyPaths: ["unrelated.md"] })
+      expect(outcome).toMatchObject({ ok: true, kind: "already-current", dirtyPaths: ["unrelated.md"] })
       expect(readFileSync(join(checkout, "unrelated.md"), "utf8")).toBe("keep me\n")
       expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# environment projection\n")
       const calls = spawned.mock.calls
@@ -1084,9 +1085,6 @@ describe("gitomic project and checkout synchronization", () => {
         expect(call[2]?.env?.GITOMIC_SYNTHETIC_SECRET).toBeUndefined()
         expect(call[2]?.env?.GITOMIC_MARKER).toBe("explicit")
       }
-      const scratch = calls.find((call) => (call[1] as string[]).includes("write-tree"))
-      expect(scratch).toBeDefined()
-      expect(scratch![2]?.env?.GIT_INDEX_FILE).not.toBe(baseEnv.GIT_INDEX_FILE)
       spawned.mockClear()
       checkoutLockPath(checkout)
       expect(spawned.mock.calls).toHaveLength(1)
@@ -1387,7 +1385,7 @@ describe("gitomic project and checkout synchronization", () => {
    * the index and tree stayed at the parent: `git status` shows the commit's whole inverse delta. Once the commit
    * was pushed, `project` said already-current over that stale index, because it judged only the ref.
    */
-  describe("Witness 6: an index left at the pre-advance tree is carried forward, never reported current", () => {
+  describe("Witness 6: an index left at the pre-advance tree refuses and is preserved, never reported current", () => {
     function commitThenLeaveIndexAtParent(checkout: string): { parent: string; head: string } {
       const parent = git(checkout, "rev-parse", "HEAD")
       writeFileSync(join(checkout, "tracked.md"), "# committed by the hook\n")
@@ -1421,21 +1419,14 @@ describe("gitomic project and checkout synchronization", () => {
 
         const result = await projectCheckout({ repoRoot: checkout, recovery: true })
 
-        if (shape === "stale-raw") {
-          expect(result, JSON.stringify(result)).toMatchObject({ ok: false })
-          if (result.ok) throw new Error("historical raw bytes must not be accepted as unrelated staging")
-          expect(result.error).toMatch(/added\.md|tracked\.md/)
-          expect(readFileSync(indexPath)).toEqual(index)
-          expect(readFileSync(join(checkout, "tracked.md"))).toEqual(tracked)
-        } else {
-          expect(result, JSON.stringify(result)).toMatchObject({
-            ok: true,
-            kind: "synchronized",
-            repairedIndexFrom: parent,
-          })
-          expect(git(checkout, "write-tree")).toBe(git(checkout, "rev-parse", `${head}^{tree}`))
-          expect(worktreeDirtyPaths(checkout)).toEqual([])
-        }
+        // An index left at the pre-advance tree is refused whatever bytes the worktree has.
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: false, kind: "dirt-unverifiable" })
+        if (result.ok) throw new Error("an ancestor index is not a proven clean start")
+        expect(result.error).toMatch(/added\.md|tracked\.md/)
+        expect(result.error).toContain("Resolve the intended index state by hand")
+        expect(readFileSync(indexPath)).toEqual(index)
+        expect(readFileSync(join(checkout, "tracked.md"))).toEqual(tracked)
+        expect(parent).not.toBe(head)
         expect(git(checkout, "rev-parse", "HEAD")).toBe(head)
         expect(git(checkout, "for-each-ref", "--format=%(refname) %(objectname)")).toBe(refs)
       },
@@ -1466,7 +1457,10 @@ describe("gitomic project and checkout synchronization", () => {
         expectedDirtyPaths: worktreeDirtyPaths(checkout),
       })
 
-      expect(result, JSON.stringify(result)).toMatchObject({ ok: true, kind: "already-current" })
+      // Recovery runs the same admission, so the superseded receipt cannot make this checkout current.
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: false, kind: "dirt-unverifiable" })
+      if (result.ok) throw new Error("a superseded receipt is not a clean start")
+      expect(result.error).toContain("bystander.md")
       expect(git(checkout, "rev-parse", "HEAD")).toBe(head)
       expect(readFileSync(indexPath)).toEqual(index)
       expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# newer published content\n")
@@ -1597,49 +1591,63 @@ describe("gitomic project and checkout synchronization", () => {
       })
     })
 
-    test("after the commit is pushed, project repairs the index to HEAD and reports it", async () => {
+    test("after the commit is pushed, project refuses the stale index and names its paths", async () => {
       const { checkout } = remoteFixture()
       const { parent, head } = commitThenLeaveIndexAtParent(checkout)
       git(checkout, "push", "-q", "origin", "main")
+      const indexBefore = readFileSync(join(checkout, ".git", "index"))
 
       const result = await runCli(["project", checkout])
-      expect(result.code, result.stderr).toBe(0)
-      expect(result.stdout).toContain(`repaired-from=${parent}`)
+      expect(result.code, result.stderr).toBe(4)
+      expect(result.stderr).toContain("kind=dirt-unverifiable")
+      expect(result.stderr).toContain("added.md")
+      expect(result.stderr).toContain("tracked.md")
+      expect(result.stderr).toContain("Resolve the intended index state by hand")
+      expect(result.stdout).not.toContain("already-current")
       expect(git(checkout, "rev-parse", "HEAD")).toBe(head)
-      expect(worktreeDirtyPaths(checkout)).toEqual([])
-      expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# committed by the hook\n")
-      expect(readFileSync(join(checkout, "added.md"), "utf8")).toBe("# added by the hook\n")
+      expect(readFileSync(join(checkout, ".git", "index"))).toEqual(indexBefore)
+      expect(worktreeDirtyPaths(checkout)).toEqual(["added.md", "tracked.md"])
+      expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# original\n")
+      expect(existsSync(join(checkout, "added.md"))).toBe(false)
+      expect(head, "the hook's commit is intact").not.toBe(parent)
     })
 
-    test("repair accepts a checkout file already equal to the pushed tip", async () => {
+    test("a checkout file already equal to the pushed tip does not make a stale index current", async () => {
       const { checkout } = remoteFixture()
       const { parent, head } = commitThenLeaveIndexAtParent(checkout)
       git(checkout, "push", "-q", "origin", "main")
       writeFileSync(join(checkout, "tracked.md"), "# committed by the hook\n")
+      const indexBefore = readFileSync(join(checkout, ".git", "index"))
 
       const result = await runCli(["project", checkout])
 
-      expect(result.code, result.stderr).toBe(0)
-      expect(result.stdout).toContain(`repaired-from=${parent}`)
+      expect(result.code, result.stderr).toBe(4)
+      expect(result.stderr).toContain("kind=dirt-unverifiable")
+      expect(result.stdout).not.toContain("already-current")
+      expect(readFileSync(join(checkout, ".git", "index"))).toEqual(indexBefore)
       expect(git(checkout, "rev-parse", "HEAD")).toBe(head)
-      expect(worktreeDirtyPaths(checkout)).toEqual([])
+      expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# committed by the hook\n")
+      expect(parent).not.toBe(head)
     })
 
-    test("when origin has moved on, project repairs the index and then fast-forwards", async () => {
+    test("when origin has moved on, project refuses the stale index instead of fast-forwarding", async () => {
       const { checkout, landAtOrigin } = remoteFixture()
-      const { parent } = commitThenLeaveIndexAtParent(checkout)
+      const { head } = commitThenLeaveIndexAtParent(checkout)
       git(checkout, "push", "-q", "origin", "main")
       const landed = landAtOrigin("bystander.md", "# landed after the hook\n")
 
       const result = await runCli(["project", checkout])
-      expect(result.code).toBe(0)
-      expect(result.stdout).toContain("kind=synchronized")
-      expect(result.stdout).toContain(`repaired-from=${parent}`)
-      expect(git(checkout, "rev-parse", "HEAD")).toBe(landed)
-      expect(worktreeDirtyPaths(checkout)).toEqual([])
+      expect(result.code, result.stderr).toBe(4)
+      expect(result.stderr).toContain("kind=dirt-unverifiable")
+      expect(result.stderr).toContain(`the local tip is ${head}`)
+      expect(result.stderr).toContain(`the requested target is ${landed}`)
+      expect(git(checkout, "rev-parse", "HEAD")).toBe(head)
+      expect(readFileSync(join(checkout, "bystander.md"), "utf8"), "the landing never reached the worktree").toBe(
+        "# bystander\n",
+      )
     })
 
-    test("unrelated dirt survives the repair exactly", async () => {
+    test("unrelated dirt survives the refusal exactly", async () => {
       const { checkout } = remoteFixture()
       commitThenLeaveIndexAtParent(checkout)
       git(checkout, "push", "-q", "origin", "main")
@@ -1647,9 +1655,10 @@ describe("gitomic project and checkout synchronization", () => {
       writeFileSync(join(checkout, "untracked.md"), "# local untracked file\n")
 
       const result = await runCli(["project", checkout])
-      expect(result.code).toBe(0)
-      expect(worktreeDirtyPaths(checkout)).toEqual(["bystander.md", "untracked.md"])
+      expect(result.code, result.stderr).toBe(4)
+      expect(worktreeDirtyPaths(checkout)).toEqual(["added.md", "bystander.md", "tracked.md", "untracked.md"])
       expect(readFileSync(join(checkout, "bystander.md"), "utf8")).toBe("# local uncommitted edit\n")
+      expect(readFileSync(join(checkout, "untracked.md"), "utf8")).toBe("# local untracked file\n")
     })
 
     test("an edit on top of the stale tree refuses, exit 4, and changes nothing", async () => {
@@ -1661,13 +1670,13 @@ describe("gitomic project and checkout synchronization", () => {
 
       const result = await runCli(["project", checkout])
       expect(result.code).toBe(4)
-      expect(result.stderr).toContain("kind=worktree-update-refused")
+      expect(result.stderr).toContain("kind=dirt-unverifiable")
       expect(git(checkout, "rev-parse", "HEAD")).toBe(head)
       expect(git(checkout, "write-tree")).toBe(indexBefore)
       expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# a local edit nobody committed\n")
     })
 
-    test("an index two commits behind is repaired from tip~2", async () => {
+    test("an index two commits behind is refused and its tree copy cleaned up", async () => {
       const { checkout } = remoteFixture()
       const { parent } = commitThenLeaveIndexAtParent(checkout)
       // A later landing that commits without the index, as `gitomic apply` does.
@@ -1677,62 +1686,63 @@ describe("gitomic project and checkout synchronization", () => {
       git(checkout, "push", "-q", "origin", "main")
 
       const result = await runCli(["project", checkout])
-      expect(result.code).toBe(0)
-      expect(result.stdout).toContain(`repaired-from=${parent}`)
+      expect(result.code).toBe(4)
+      expect(result.stderr).toContain("kind=dirt-unverifiable")
       expect(git(checkout, "rev-parse", "HEAD~2")).toBe(parent)
-      expect(worktreeDirtyPaths(checkout)).toEqual([])
+      expect(worktreeDirtyPaths(checkout)).toEqual(["added.md", "tracked.md"])
       // The index's tree was read from a copy, and the copy is gone.
       const gitDir = git(checkout, "rev-parse", "--absolute-git-dir")
       expect(readdirSync(gitDir).filter((name) => name.startsWith("index") && name !== "index")).toEqual([])
     })
 
-    // 1 is inside the first window, 300 the second, 5,000 the third (256, then 4,096, then 10,000 commits).
-    test.each([1, 300, 5_000])(
-      "an index %i behind in a history too long for one read is repaired: the walk pages",
-      (behind) => {
-        const root = mkdtempSync(join(tmpdir(), "gitomic-long-history-"))
-        roots.push(root)
-        const repo = join(root, "long")
-        git(root, "init", "-q", "--initial-branch=main", "long")
-        // 13,500 first-parent commits print about 1.1 MB of `%H %T` lines, past spawnSync's 1 MiB default.
-        const commits = 13_500
-        const stream: string[] = []
-        for (let i = 1; i <= commits; i += 1) {
-          const body = `${i}\n`
-          stream.push(
-            "commit refs/heads/main",
-            `mark :${i}`,
-            `committer Test <test@example.com> ${1_700_000_000 + i} +0000`,
-            "data 2",
-            "c",
-            ...(i === 1 ? [] : [`from :${i - 1}`]),
-            "M 644 inline counter.md",
-            `data ${Buffer.byteLength(body)}`,
-            body,
-          )
-        }
-        const imported = spawnSync("git", ["-C", repo, "fast-import", "--quiet"], {
-          input: `${stream.join("\n")}\n`,
-          encoding: "utf8",
-        })
-        expect(imported.status, imported.stderr).toBe(0)
-        git(repo, "read-tree", "--reset", "-u", "HEAD")
-        const head = git(repo, "rev-parse", "HEAD")
-        const parent = git(repo, "rev-parse", `HEAD~${behind}`)
-        git(repo, "read-tree", "-m", "-u", head, parent)
-        expect(worktreeDirtyPaths(repo)).toEqual(["counter.md"])
+    // The ancestor walk is gone; a deep ancestor index is refused by the same fast comparison.
+    test("an index 5,000 behind is refused promptly: no depth cliff in the refusal", () => {
+      const behind = 5_000
+      const root = mkdtempSync(join(tmpdir(), "gitomic-long-history-"))
+      roots.push(root)
+      const repo = join(root, "long")
+      git(root, "init", "-q", "--initial-branch=main", "long")
+      // 13,500 first-parent commits print about 1.1 MB of `%H %T` lines, past spawnSync's 1 MiB default.
+      const commits = 13_500
+      const stream: string[] = []
+      for (let i = 1; i <= commits; i += 1) {
+        const body = `${i}\n`
+        stream.push(
+          "commit refs/heads/main",
+          `mark :${i}`,
+          `committer Test <test@example.com> ${1_700_000_000 + i} +0000`,
+          "data 2",
+          "c",
+          ...(i === 1 ? [] : [`from :${i - 1}`]),
+          "M 644 inline counter.md",
+          `data ${Buffer.byteLength(body)}`,
+          body,
+        )
+      }
+      const imported = spawnSync("git", ["-C", repo, "fast-import", "--quiet"], {
+        input: `${stream.join("\n")}\n`,
+        encoding: "utf8",
+      })
+      expect(imported.status, imported.stderr).toBe(0)
+      git(repo, "read-tree", "--reset", "-u", "HEAD")
+      const head = git(repo, "rev-parse", "HEAD")
+      const parent = git(repo, "rev-parse", `HEAD~${behind}`)
+      git(repo, "read-tree", "-m", "-u", head, parent)
+      expect(worktreeDirtyPaths(repo)).toEqual(["counter.md"])
 
-        const outcome = synchronizeCheckoutToCommit({
-          repoRoot: repo,
-          from: head,
-          to: head,
-          ref: "refs/heads/main",
-          expectedDirtyPaths: ["counter.md"],
-        })
-        expect(outcome).toEqual({ ok: true, kind: "synchronized", dirtyPaths: [], repairedIndexFrom: parent })
-        expect(readFileSync(join(repo, "counter.md"), "utf8")).toBe(`${commits}\n`)
-      },
-    )
+      const outcome = synchronizeCheckoutToCommit({
+        repoRoot: repo,
+        from: head,
+        to: head,
+        ref: "refs/heads/main",
+        expectedDirtyPaths: ["counter.md"],
+      })
+      expect(outcome, JSON.stringify(outcome)).toMatchObject({ ok: false, kind: "dirt-unverifiable" })
+      if (outcome.ok) throw new Error("an ancestor index is refused however deep it is")
+      expect(outcome.error).toContain("counter.md")
+      expect(readFileSync(join(repo, "counter.md"), "utf8")).toBe(`${commits - behind}\n`)
+      expect(git(repo, "write-tree")).toBe(git(repo, "rev-parse", `${parent}^{tree}`))
+    })
 
     test("an index left at an ancestor crosses the ancestor's directory<->file swap", () => {
       const root = mkdtempSync(join(tmpdir(), "gitomic-swap-carry-"))
@@ -1762,14 +1772,12 @@ describe("gitomic project and checkout synchronization", () => {
         expectedDirtyPaths,
       })
 
-      expect(outcome, JSON.stringify(outcome)).toEqual({
-        ok: true,
-        kind: "synchronized",
-        dirtyPaths: [],
-        repairedIndexFrom: ancestor,
-      })
+      expect(outcome, JSON.stringify(outcome)).toMatchObject({ ok: false, kind: "dirt-unverifiable" })
+      if (outcome.ok) throw new Error("an ancestor index is not a proven clean start")
+      expect(outcome.error).toContain(".km")
       expect(readFileSync(join(repo, ".km"), "utf8")).toBe("trap\n")
-      expect(worktreeDirtyPaths(repo)).toEqual([])
+      expect(git(repo, "write-tree")).toBe(git(repo, "rev-parse", `${ancestor}^{tree}`))
+      expect(ancestor).not.toBe(head)
     })
 
     test("a git read past the output limit names ENOBUFS, never its truncated output", () => {
@@ -1839,18 +1847,13 @@ describe("gitomic project and checkout synchronization", () => {
       const result = await runCli(["project", checkout])
       expect(result.code).toBe(4)
       expect(result.stderr).toContain("kind=dirt-unverifiable")
-      expect(result.stderr).toContain(`first-parent ancestors`)
+      expect(result.stderr).toContain("the local tip is")
+      expect(result.stderr).toContain("Resolve the intended index state by hand")
       expect(result.stdout).not.toContain("already-current")
       expect(git(checkout, "write-tree")).toBe(indexBefore)
       expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# staged by hand\n")
     })
 
-    // @failure #42690 (live 2026-12-09 05:40Z, /hh): a writer's own checkout projection staged a landed path's new
-    // content and stopped, leaving refs/heads/main at an older published commit. The index then held the local tip's
-    // tree plus that one path at its landed content — no commit's tree — so every projection refused
-    // dirt-unverifiable forever, although nothing staged was local work. A staged path whose entry equals its entry
-    // at the projection target is that landing's own content; the projection carries it, and anything else still
-    // refuses (@chief 51a36187).
     // @level l1 @consumer state-checkout-sync and every projectCheckout caller @testonly none
     describe("staged paths already at the landing's content (#42690)", () => {
       function fixture() {
@@ -1863,22 +1866,25 @@ describe("gitomic project and checkout synchronization", () => {
         return { ...original, local, tip }
       }
 
-      test("an index holding the local tip plus one path at the target's content projects to the target", async () => {
+      test("an index holding the local tip plus one path at the target's content refuses and is kept", async () => {
         const { checkout, local, tip } = fixture()
         writeFileSync(join(checkout, "tracked.md"), "# landed tick\n")
         git(checkout, "add", "tracked.md")
         // No commit's tree: the bystander landing is absent from the index.
         expect(git(checkout, "write-tree")).not.toBe(git(checkout, "rev-parse", `${tip}^{tree}`))
         expect(git(checkout, "rev-parse", "HEAD")).toBe(local)
+        const indexBefore = git(checkout, "write-tree")
 
         const result = await runCli(["project", checkout])
-        expect(result.stderr).toBe("")
-        expect(result.code).toBe(0)
-        expect(git(checkout, "rev-parse", "HEAD")).toBe(tip)
-        expect(git(checkout, "write-tree")).toBe(git(checkout, "rev-parse", `${tip}^{tree}`))
+        expect(result.code, result.stderr).toBe(4)
+        expect(result.stderr).toContain("kind=dirt-unverifiable")
+        expect(result.stderr).toContain("tracked.md")
+        expect(result.stdout).not.toContain("already-current")
+        expect(git(checkout, "rev-parse", "HEAD")).toBe(local)
+        expect(git(checkout, "write-tree")).toBe(indexBefore)
         expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# landed tick\n")
-        expect(readFileSync(join(checkout, "bystander.md"), "utf8")).toBe("# bystander moved\n")
-        expect(git(checkout, "status", "--porcelain")).toBe("")
+        expect(readFileSync(join(checkout, "bystander.md"), "utf8")).toBe("# bystander\n")
+        expect(tip).not.toBe(local)
       })
 
       test("a staged path at any other content still refuses, exit 4, changing nothing", async () => {
@@ -1971,7 +1977,7 @@ describe("gitomic project and checkout synchronization", () => {
       // @failure Recovery discards a genuine stage present beside Git-normalized HEAD bytes, or refuses its second run.
       // @level l1 @consumer on-demand checkout recovery @testonly none
       test.each(["normalized", "foreign-only"] as const)(
-        "recovery retains an already-present foreign stage through two invocations (%s)",
+        "recovery refuses an already-present foreign stage through two invocations (%s)",
         async (shape) => {
           const original = shape === "normalized" ? fixture() : remoteFixture()
           const { checkout } = original
@@ -1986,9 +1992,10 @@ describe("gitomic project and checkout synchronization", () => {
             recovery: true as const,
           })
 
-          expect(result, JSON.stringify(result)).toMatchObject({ ok: true, kind: "synchronized" })
-          expect(git(checkout, "rev-parse", "HEAD")).toBe(to)
-          expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# successor\n")
+          expect(result, JSON.stringify(result)).toMatchObject({ ok: false, kind: "dirt-unverifiable" })
+          if (result.ok) throw new Error("a foreign stage is never adopted by recovery")
+          expect(result.error).toContain("bystander.md")
+          expect(git(checkout, "rev-parse", "HEAD")).not.toBe(to)
           expect(git(checkout, "ls-files", "--stage", "--", "bystander.md")).toBe(retainedEntry)
           expect(readFileSync(join(checkout, "bystander.md"), "utf8")).toBe(staged)
           const indexPath = join(git(checkout, "rev-parse", "--absolute-git-dir"), "index")
@@ -1999,15 +2006,15 @@ describe("gitomic project and checkout synchronization", () => {
             recovery: true as const,
           })
 
-          expect(repeated, JSON.stringify(repeated)).toMatchObject({ ok: true, kind: "already-current" })
-          expect(git(checkout, "rev-parse", "HEAD")).toBe(to)
+          expect(repeated, JSON.stringify(repeated)).toMatchObject({ ok: false, kind: "dirt-unverifiable" })
+          expect(git(checkout, "rev-parse", "HEAD")).not.toBe(to)
           expect(git(checkout, "ls-files", "--stage", "--", "bystander.md")).toBe(retainedEntry)
           expect(readFileSync(indexPath)).toEqual(afterFirst)
           expect(readFileSync(join(checkout, "bystander.md"), "utf8")).toBe(staged)
         },
       )
 
-      test("explicit recovery retains both paths of an unrelated staged rename", () => {
+      test("explicit recovery refuses an unrelated staged rename and keeps both of its paths", () => {
         const { checkout, landAtOrigin } = remoteFixture()
         const from = git(checkout, "rev-parse", "HEAD")
         const to = landAtOrigin("tracked.md", "# successor\n")
@@ -2027,15 +2034,15 @@ describe("gitomic project and checkout synchronization", () => {
           recovery: true,
         })
 
-        expect(outcome).toMatchObject({ ok: true, kind: "synchronized", dirtyPaths: ["bystander.md", "renamed.md"] })
+        expect(outcome, JSON.stringify(outcome)).toMatchObject({ ok: false, kind: "dirt-unverifiable" })
+        if (outcome.ok) throw new Error("an unrelated staged rename is never adopted by recovery")
+        expect(outcome.error).toContain("bystander.md")
+        expect(outcome.error).toContain("renamed.md")
         expect(git(checkout, "rev-parse", "HEAD")).toBe(to)
         expect(git(checkout, "ls-files", "--stage", "--", "bystander.md", "renamed.md")).toBe(staged)
-        expect(git(checkout, "diff", "--cached", "--name-status", "--no-renames")).toBe(
-          "D\tbystander.md\nA\trenamed.md",
-        )
         expect(existsSync(join(checkout, "bystander.md"))).toBe(false)
         expect(readFileSync(join(checkout, "renamed.md"), "utf8")).toBe("# bystander\n")
-        expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# successor\n")
+        expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# original\n")
       })
 
       // @failure A post-transition recovery refusal denies the checkout and ref changes that already happened.
@@ -2354,7 +2361,7 @@ describe("gitomic project and checkout synchronization", () => {
       )
     })
 
-    test("an index 70 commits behind is repaired: the search has no depth cliff", async () => {
+    test("an index 70 commits behind is refused: no depth cliff, and no history read decides it", async () => {
       const { checkout } = remoteFixture()
       const { parent } = commitThenLeaveIndexAtParent(checkout)
       // 69 later landings that commit without the index, as `gitomic apply` does.
@@ -2365,12 +2372,13 @@ describe("gitomic project and checkout synchronization", () => {
       git(checkout, "push", "-q", "origin", "main")
 
       const result = await runCli(["project", checkout])
-      expect(result.code).toBe(0)
-      expect(result.stdout).toContain(`repaired-from=${parent}`)
-      expect(worktreeDirtyPaths(checkout)).toEqual([])
+      expect(result.code, result.stderr).toBe(4)
+      expect(result.stderr).toContain("kind=dirt-unverifiable")
+      expect(git(checkout, "write-tree")).toBe(git(checkout, "rev-parse", `${parent}^{tree}`))
+      expect(worktreeDirtyPaths(checkout)).toEqual(["added.md", "tracked.md"])
     })
 
-    test("apply --checkout over a stale index repairs it first and never mixes the stale entries in", async () => {
+    test("apply --checkout over a stale index refuses instead of repairing it and mixing stale entries in", async () => {
       const { bare, checkout } = remoteFixture()
       commitThenLeaveIndexAtParent(checkout)
       git(checkout, "push", "-q", "origin", "main")
@@ -2392,15 +2400,14 @@ describe("gitomic project and checkout synchronization", () => {
         file,
       ])
       rmSync(file, { force: true })
-      expect(result.code).toBe(0)
-      const landed = result.stdout.trim()
-      expect(git(checkout, "rev-parse", "HEAD")).toBe(landed)
-      expect(worktreeDirtyPaths(checkout)).toEqual([])
-      expect(readFileSync(join(checkout, "added.md"), "utf8")).toBe("# added by the hook\n")
-      expect(readFileSync(join(checkout, "bystander.md"), "utf8")).toBe("# written through apply --checkout\n")
+      // The commit lands at the origin; the checkout projection refuses and says so on stderr.
+      expect(result.stderr).toContain("projection failed")
+      expect(result.stderr).toContain("kind=dirt-unverifiable")
+      expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(base)
+      expect(readFileSync(join(checkout, "bystander.md"), "utf8")).toBe("# bystander\n")
     })
 
-    test("HEAD at the tip over a stale index is repaired, never reported current as it stands, even to the library", () => {
+    test("HEAD at the tip over a stale index is never reported current, even to the library", () => {
       const { checkout } = remoteFixture()
       const { parent, head } = commitThenLeaveIndexAtParent(checkout)
       const outcome = synchronizeCheckoutToCommit({
@@ -2410,9 +2417,151 @@ describe("gitomic project and checkout synchronization", () => {
         ref: "refs/heads/main",
         expectedDirtyPaths: worktreeDirtyPaths(checkout),
       })
-      expect(outcome).toMatchObject({ ok: true, kind: "synchronized", repairedIndexFrom: parent })
-      expect(git(checkout, "write-tree")).toBe(git(checkout, "rev-parse", `${head}^{tree}`))
-      expect(worktreeDirtyPaths(checkout)).toEqual([])
+      expect(outcome).toMatchObject({ ok: false, kind: "dirt-unverifiable" })
+      if (outcome.ok) throw new Error("a stale index is never current")
+      expect(outcome.error).toContain("tracked.md")
+      expect(git(checkout, "write-tree")).toBe(git(checkout, "rev-parse", `${parent}^{tree}`))
+      expect(worktreeDirtyPaths(checkout)).toEqual(["added.md", "tracked.md"])
+      expect(parent).not.toBe(head)
+    })
+  })
+
+  // A staged difference the projection cannot prove is refused and preserved, never carried.
+  describe("#44679: an ambiguous staged difference refuses with literal paths and keeps its bytes", () => {
+    /** H -> B (tracked.md) -> C (bystander.md): two landings already published at origin. */
+    function twoLandings() {
+      const original = remoteFixture()
+      const h = git(original.checkout, "rev-parse", "HEAD")
+      const b = original.landAtOrigin("tracked.md", "# landed B\n")
+      const c = original.landAtOrigin("bystander.md", "# landed C\n")
+      git(original.checkout, "fetch", "-q", "origin")
+      return { ...original, h, b, c }
+    }
+
+    function assertRefusedKeepingIndex(
+      result: { code: number; stdout: string; stderr: string },
+      checkout: string,
+      indexTree: string,
+      paths: readonly string[],
+    ): void {
+      expect(result.code, result.stderr).toBe(4)
+      expect(result.stdout).not.toContain("already-current")
+      expect(result.stderr).toContain("kind=dirt-unverifiable")
+      expect(result.stderr).toContain("Resolve the intended index state by hand")
+      for (const path of paths) expect(result.stderr).toContain(path)
+      expect(git(checkout, "write-tree"), "the index is byte-for-byte the stage").toBe(indexTree)
+    }
+
+    test("(a) a same-version staged deletion refuses and keeps the index and the file", async () => {
+      const { checkout } = remoteFixture()
+      const tip = git(checkout, "rev-parse", "HEAD")
+      git(checkout, "rm", "-q", "--cached", "tracked.md")
+      const indexTree = git(checkout, "write-tree")
+
+      const result = await runCli(["project", checkout])
+
+      assertRefusedKeepingIndex(result, checkout, indexTree, ["tracked.md"])
+      expect(git(checkout, "rev-parse", "HEAD")).toBe(tip)
+      expect(readFileSync(join(checkout, "tracked.md"), "utf8"), "the deleted file is still on disk").toBe(
+        "# original\n",
+      )
+    })
+
+    test.each([
+      { name: "(b) B-penultimate, projected to C", target: "c" as const },
+      { name: "(c) B-tip, projected to B", target: "b" as const },
+    ])("$name refuses and keeps the staged deletion", async ({ target }) => {
+      const { checkout, h, b, c } = twoLandings()
+      // An interrupted projection's leftover: the landing's tree, minus the path the person had deleted.
+      git(checkout, "read-tree", "--reset", "-u", b)
+      git(checkout, "rm", "-q", "--cached", "tracked.md")
+      const indexTree = git(checkout, "write-tree")
+      expect(git(checkout, "rev-parse", "refs/heads/main"), "the ref never moved").toBe(h)
+
+      const result = await runCli(["project", checkout])
+
+      assertRefusedKeepingIndex(result, checkout, indexTree, ["tracked.md"])
+      expect(git(checkout, "rev-parse", "HEAD")).toBe(h)
+      expect(target === "b" ? b : c).not.toBe(h)
+    })
+
+    test("(d) a staged deletion followed by a newer target refuses and keeps the deletion", async () => {
+      const { checkout, landAtOrigin } = remoteFixture()
+      const h = git(checkout, "rev-parse", "HEAD")
+      git(checkout, "rm", "-q", "--cached", "tracked.md")
+      const indexTree = git(checkout, "write-tree")
+      const b = landAtOrigin("tracked.md", "# landed after the stage\n")
+      const c = landAtOrigin("bystander.md", "# second landing\n")
+
+      const result = await runCli(["project", checkout])
+
+      assertRefusedKeepingIndex(result, checkout, indexTree, ["tracked.md"])
+      expect(git(checkout, "rev-parse", "HEAD")).toBe(h)
+      expect(c).not.toBe(b)
+      expect(readFileSync(join(checkout, "bystander.md"), "utf8")).toBe("# bystander\n")
+    })
+
+    // @level l1 @consumer km recover-checkout @testonly none
+    test("(i) recovery over an equal or newer tip still refuses a staged deletion", async () => {
+      const { checkout, landAtOrigin } = remoteFixture()
+      const h = git(checkout, "rev-parse", "HEAD")
+      git(checkout, "rm", "-q", "--cached", "tracked.md")
+      const indexTree = git(checkout, "write-tree")
+
+      const equal = await projectCheckout({ repoRoot: checkout, recovery: true })
+      expect(equal, JSON.stringify(equal)).toMatchObject({ ok: false, kind: "dirt-unverifiable" })
+      expect(git(checkout, "write-tree")).toBe(indexTree)
+
+      const landed = landAtOrigin("bystander.md", "# newer target\n")
+      const newer = await projectCheckout({ repoRoot: checkout, recovery: true })
+      expect(newer, JSON.stringify(newer)).toMatchObject({ ok: false, kind: "dirt-unverifiable" })
+      if (newer.ok) throw new Error("recovery never adopts a staged deletion")
+      expect(newer.error).toContain("tracked.md")
+      expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(h)
+      expect(git(checkout, "write-tree")).toBe(indexTree)
+      expect(landed).not.toBe(h)
+    })
+
+    // @level l1 @consumer state-checkout-sync preflight @testonly none
+    test("(k) an intervening staged edit after the preflight refuses before the ref moves", async () => {
+      const { checkout, landAtOrigin } = remoteFixture()
+      const h = git(checkout, "rev-parse", "HEAD")
+      writeFileSync(join(checkout, "bystander.md"), "# local work\n")
+      const landed = landAtOrigin("tracked.md", "# landing\n")
+
+      const outcome = await projectRemoteFirstFastForward({
+        repoRoot: checkout,
+        to: landed,
+        remote: "origin",
+        ref: "refs/heads/main",
+        expectedDirtyPaths: ["bystander.md"],
+        beforeRefAdvance: () => {
+          writeFileSync(join(checkout, "tracked.md"), "# staged between preflight and merge\n")
+          git(checkout, "add", "tracked.md")
+        },
+      })
+
+      expect(outcome.ok, JSON.stringify(outcome)).toBe(false)
+      expect(outcome.ok ? "" : outcome.kind).toMatch(/^(dirt-unverifiable|worktree-update-refused)$/u)
+      expect(outcome.ok ? "" : outcome.error).toContain("tracked.md")
+      // Either refusal leaves the person's staged edit untouched, and the next projection refuses it by name.
+      expect([h, landed]).toContain(git(checkout, "rev-parse", "refs/heads/main"))
+      expect(git(checkout, "diff", "--cached", "--name-only")).toBe("tracked.md")
+      expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# staged between preflight and merge\n")
+    })
+
+    test("(h) controls: a clean remote advance, then a clean explicit recovery, still project", async () => {
+      const { checkout, landAtOrigin } = remoteFixture()
+      const landed = landAtOrigin("tracked.md", "# clean landing\n")
+
+      const first = await projectCheckout({ repoRoot: checkout })
+      expect(first, JSON.stringify(first)).toMatchObject({ ok: true, kind: "synchronized" })
+      expect(git(checkout, "rev-parse", "HEAD")).toBe(landed)
+      expect(git(checkout, "write-tree")).toBe(git(checkout, "rev-parse", `${landed}^{tree}`))
+
+      const again = await projectCheckout({ repoRoot: checkout, recovery: true })
+      expect(again, JSON.stringify(again)).toMatchObject({ ok: true, kind: "already-current" })
+      expect(git(checkout, "rev-parse", "HEAD")).toBe(landed)
     })
   })
 
@@ -2744,7 +2893,9 @@ describe("gitomic project and checkout synchronization", () => {
       expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(descendant)
       expect(git(checkout, "rev-parse", "refs/heads/main")).not.toBe(tipBefore)
 
-      // Repeating projection from this state heals the checkout cleanly
+      // Repeating projection from this state refuses and keeps the stale index.
+      const indexPath = join(checkout, ".git", "index")
+      const indexBefore = readFileSync(indexPath)
       const repeat = await projectRemoteFirstFastForward({
         repoRoot: checkout,
         to: landed,
@@ -2752,13 +2903,15 @@ describe("gitomic project and checkout synchronization", () => {
         ref: "refs/heads/main",
         expectedDirtyPaths: ["bystander.md"],
       })
-      expect(repeat.ok).toBe(true)
-      expect(repeat.kind).toBe("synchronized")
+      expect(repeat.ok, "error" in repeat ? repeat.error : "").toBe(false)
+      expect(repeat.ok ? "" : repeat.kind).toBe("dirt-unverifiable")
+      expect(repeat.ok ? "" : repeat.error).toContain("tracked.md")
+      expect(readFileSync(indexPath)).toEqual(indexBefore)
       expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(descendant)
-      expect(readFileSync(join(checkout, "second.md"), "utf8")).toBe("# concurrent second landing\n")
-      expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# first remote landing\n")
+      expect(existsSync(join(checkout, "second.md"))).toBe(false)
+      expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# original\n")
       expect(readFileSync(join(checkout, "bystander.md"), "utf8")).toBe("# local work\n")
-      expect(worktreeDirtyPaths(checkout)).toEqual(["bystander.md"])
+      expect(worktreeDirtyPaths(checkout)).toEqual(["bystander.md", "second.md", "tracked.md"])
     })
 
     // hh #42693 (@cto eecd120f): live 2026-12-09 05:40Z /hh, the ref advance failed with HEAD still at the old tip and
@@ -2868,7 +3021,7 @@ describe("gitomic project and checkout synchronization", () => {
       expect(realIndexWrites(checkout).slice(writesBefore), "no merge into the real index and no restore").toEqual([])
     })
 
-    test("a real-index merge that fails after the ref moved leaves the checkout behind, and the next projection carries it (@cto test 3)", async () => {
+    test("a real-index merge that fails after the ref moved leaves the checkout behind, and the next projection refuses it by name (@cto test 3)", async () => {
       const { checkout, landAtOrigin } = remoteFixture()
       writeFileSync(join(checkout, "bystander.md"), "# local work\n")
       const tipBefore = git(checkout, "rev-parse", "HEAD")
@@ -2892,6 +3045,7 @@ describe("gitomic project and checkout synchronization", () => {
       expect(git(checkout, "diff", "--cached", "--name-only", tipBefore)).toBe("")
       expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# original\n")
 
+      const indexBefore = readFileSync(join(checkout, ".git", "index"))
       const carried = await projectRemoteFirstFastForward({
         repoRoot: checkout,
         to: landed,
@@ -2899,17 +3053,21 @@ describe("gitomic project and checkout synchronization", () => {
         ref: "refs/heads/main",
         expectedDirtyPaths: ["bystander.md"],
       })
-      expect(carried.ok, "error" in carried ? carried.error : "").toBe(true)
+      expect(carried.ok, "error" in carried ? carried.error : "").toBe(false)
+      expect(carried.ok ? "" : carried.kind).toBe("dirt-unverifiable")
+      expect(carried.ok ? "" : carried.error).toContain("tracked.md")
+      expect(carried.ok ? "" : carried.error).toContain("Resolve the intended index state by hand")
+      expect(readFileSync(join(checkout, ".git", "index")), "the index is byte-identical").toEqual(indexBefore)
       expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(landed)
-      expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("")
-      expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# first remote landing\n")
-      expect(worktreeDirtyPaths(checkout)).toEqual(["bystander.md"])
+      expect(git(checkout, "diff", "--cached", "--name-only", tipBefore)).toBe("")
+      expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# original\n")
+      expect(worktreeDirtyPaths(checkout)).toEqual(["bystander.md", "tracked.md"])
     })
 
     // @failure hh #43302 (live /hh 2026-12-10 05:13:23Z, ten minutes of refused projections): the merge lost another
     // git's index.lock AFTER the authored paths were staged, over a landing that also carried a foreign commit. The
     // index then held the old tip's tree plus the authored entry: no commit's tree, so the carry refused every pass.
-    test("a merge cut off after the authored stage, over a landing that skips a commit, is carried by the next projection (#43302)", async () => {
+    test("a merge cut off after the authored stage, over a landing that skips a commit, is refused by the next projection (#43302)", async () => {
       const { checkout, landAtOrigin } = remoteFixture()
       writeFileSync(join(checkout, "bystander.md"), "# local work\n")
       landAtOrigin("skipped.md", "# a foreign landing the authored one sits on\n")
@@ -2934,6 +3092,7 @@ describe("gitomic project and checkout synchronization", () => {
       // The live shape: the authored entry is staged, the skipped commit's path is not.
       expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("skipped.md")
 
+      const indexBefore = readFileSync(join(checkout, ".git", "index"))
       const carried = await projectRemoteFirstFastForward({
         repoRoot: checkout,
         to: landed,
@@ -2941,12 +3100,15 @@ describe("gitomic project and checkout synchronization", () => {
         ref: "refs/heads/main",
         expectedDirtyPaths: ["bystander.md"],
       })
-      expect(carried.ok, "error" in carried ? carried.error : "").toBe(true)
+      expect(carried.ok, "error" in carried ? carried.error : "").toBe(false)
+      expect(carried.ok ? "" : carried.kind).toBe("dirt-unverifiable")
+      expect(carried.ok ? "" : carried.error).toContain("skipped.md")
+      expect(readFileSync(join(checkout, ".git", "index")), "the index is byte-identical").toEqual(indexBefore)
       expect(git(checkout, "rev-parse", "refs/heads/main")).toBe(landed)
-      expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("")
-      expect(readFileSync(join(checkout, "skipped.md"), "utf8")).toBe("# a foreign landing the authored one sits on\n")
+      expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("skipped.md")
+      expect(existsSync(join(checkout, "skipped.md")), "the foreign landing never reached the worktree").toBe(false)
       expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# authored landing\n")
-      expect(worktreeDirtyPaths(checkout)).toEqual(["bystander.md"])
+      expect(worktreeDirtyPaths(checkout)).toEqual(["bystander.md", "skipped.md"])
     })
 
     test("a staged edit no recent ancestor holds still refuses: the #43302 carry adopts only landed history", async () => {
