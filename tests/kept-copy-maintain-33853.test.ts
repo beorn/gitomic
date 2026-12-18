@@ -17,7 +17,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { promisify } from "node:util"
 
-import { afterEach, describe, expect, test } from "vitest"
+import { afterEach, describe, expect, test, vi } from "vitest"
 
 import { safeRemove } from "removely"
 import {
@@ -259,7 +259,17 @@ describe("the kept-copy sweep removes only copies whose local source is gone (#4
     const busy = await copyOf(`${cacheDir}-busy`, source, rawName)
     await mkdir(join(busy, "gitomic"), { recursive: true })
     await writeFile(join(busy, "gitomic", "unpublished-commits"), "held\n")
-    expect((await openRemoteRepository(source, { cacheDir: `${cacheDir}-busy` })).repo).toBe(busy)
+    const stderrWrites: string[] = []
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      stderrWrites.push(String(chunk))
+      return true
+    })
+    try {
+      expect((await openRemoteRepository(source, { cacheDir: `${cacheDir}-busy` })).repo).toBe(busy)
+    } finally {
+      stderr.mockRestore()
+    }
+    expect(stderrWrites.join("")).toContain(`gitomic: using ${busy} in place: a maintainer holds it`)
   }, 120_000)
 
   test("keptCopyPath names the copy a reader can open: keyed, else the raw name, else the key a build would use", async () => {
