@@ -3434,13 +3434,36 @@ async function fetchRemote(
       timeoutMs,
     })
     fetched = await head(repo, scratch, baseEnv)
-    return fetched
-  } finally {
+  } catch (error) {
+    await releaseScratchRef(repo, scratch, fetched, syncRefs, baseEnv, error)
+    throw error
+  }
+  await releaseScratchRef(repo, scratch, fetched, syncRefs, baseEnv)
+  return fetched
+}
+
+/**
+ * Deletes the fetch's scratch ref. Its refusal names the repository and ref; it is thrown only when the fetch itself
+ * succeeded, and said on stderr otherwise.
+ */
+async function releaseScratchRef(
+  repo: string,
+  scratch: string,
+  fetched: Oid | undefined,
+  syncRefs: (repo: string, updates: readonly RefUpdate[]) => Promise<void>,
+  baseEnv?: NodeJS.ProcessEnv,
+  primary?: unknown,
+): Promise<void> {
+  try {
     const temporary = fetched ?? (await optionalRef(repo, scratch, baseEnv))
     if (temporary !== undefined) {
       await deleteRef(repo, scratch, temporary, `cannot release temporary fetch ref ${scratch}`, baseEnv)
       await syncRefs(repo, [{ ref: scratch, oid: null, expect: temporary }])
     }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    process.stderr.write(`gitomic: in ${repo}: ${detail}\n`)
+    if (primary === undefined) throw error
   }
 }
 

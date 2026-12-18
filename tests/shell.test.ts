@@ -1123,6 +1123,33 @@ describe("shell backend failure boundaries", { concurrent: false }, () => {
     }
   })
 
+  /** @failure A scratch ref the release cannot delete stays unnamed, and its refusal replaces the fetch's own error.
+   * @level l2
+   * @consumer The fetch scratch namespace (hh 45811); no other row drives a refused release after a failed fetch.
+   */
+  test("names the scratch ref it could not release, and keeps the fetch error", async () => {
+    const wrapper = await createGitWrapper()
+    const baseEnv = {
+      PATH: process.env.PATH,
+      GITOMIC_FAKE_GITDIR: "/tmp/gitomic-scratch-release.git",
+      GITOMIC_FAKE_LOCAL_REFS: `${"1".repeat(40)} refs/heads/main\n`,
+      GITOMIC_FAKE_HEAD: "2".repeat(40),
+      GITOMIC_FAKE_FETCH_ERROR: "fatal: the fetch died\n",
+      GITOMIC_FAIL_UPDATE_REF: "true",
+    }
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true)
+    try {
+      const backend = createShellBackend({ gitExecutable: join(wrapper.bin, "git"), baseEnv })
+      await expect(backend.fetchRemote!("ignored", "refs/heads/main", "origin")).rejects.toThrow(/the fetch died/u)
+      const said = stderr.mock.calls.map(([chunk]) => String(chunk)).join("")
+      expect(said).toMatch(/in \S+: cannot release temporary fetch ref refs\/gitomic\/fetch\/[0-9a-f-]{36}/u)
+      expect(said).toMatch(/simulated persistent update-ref failure/u)
+    } finally {
+      stderr.mockRestore()
+      await wrapper.cleanup()
+    }
+  })
+
   /** @failure A later internal resolver command starts after the original deadline or retries its cached refusal.
    * @level l2
    * @consumer WINDOW absoluteDeadlineMs; the expired-first-spawn and later-public-fetch cases never cross an internal await.
