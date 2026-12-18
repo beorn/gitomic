@@ -11,7 +11,7 @@ import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
 import { execFile } from "node:child_process"
 import fs from "node:fs"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -19,6 +19,7 @@ import { promisify } from "node:util"
 
 import { afterEach, describe, expect, test } from "vitest"
 
+import { safeRemove } from "removely"
 import { KEPT_STORE_UNINDEXED_PACK_LIMIT, keptStoreMaintenanceReason, maintainStore } from "../src/index.js"
 import { createBareRepo, git, gitWithInput } from "./helpers/git.js"
 
@@ -148,7 +149,7 @@ async function workspace() {
   const fresh = await store()
   for (let index = 1; index <= 3; index += 1) await addPack(fresh.repo, index)
   const dir = await mkdtemp(join(tmpdir(), "gitomic-kept-33853-"))
-  cleanups.push(() => rm(dir, { recursive: true, force: true }))
+  cleanups.push(() => safeRemove(dir, { within: tmpdir() }))
   const url = pathToFileURL(fresh.repo).href
   const cacheDir = join(dir, "kept")
   const kept = join(cacheDir, `${createHash("sha256").update(url).digest("hex")}.git`)
@@ -243,19 +244,19 @@ describe("the kept-copy sweep removes only copies whose local source is gone (#4
     expect((await log()).code).toBe(0)
 
     const gone = await mkdtemp(join(tmpdir(), "gitomic-gone-"))
-    cleanups.push(() => rm(gone, { recursive: true, force: true }))
+    cleanups.push(() => safeRemove(gone, { within: tmpdir() }))
     const dead = await copyOf(cacheDir, pathToFileURL(join(gone, "source.git")).href)
 
     const remote = await copyOf(cacheDir, "https://example.invalid/never/fetched.git")
 
     const unpublishedDir = await mkdtemp(join(tmpdir(), "gitomic-unpublished-"))
-    cleanups.push(() => rm(unpublishedDir, { recursive: true, force: true }))
+    cleanups.push(() => safeRemove(unpublishedDir, { within: tmpdir() }))
     const unpublished = await copyOf(cacheDir, pathToFileURL(join(unpublishedDir, "source.git")).href)
     const tree = await gitWithInput(unpublished, "", "mktree")
     const commit = await git(unpublished, "commit-tree", tree, "-m", "never pushed")
 
     const journalledDir = await mkdtemp(join(tmpdir(), "gitomic-journal-"))
-    cleanups.push(() => rm(journalledDir, { recursive: true, force: true }))
+    cleanups.push(() => safeRemove(journalledDir, { within: tmpdir() }))
     const journalled = await copyOf(cacheDir, pathToFileURL(join(journalledDir, "source.git")).href)
     await mkdir(join(journalled, "gitomic"), { recursive: true })
     await writeFile(join(journalled, "gitomic", "lease-rejections.2026-12-17.jsonl"), "{}\n")

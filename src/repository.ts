@@ -8,6 +8,7 @@ import { GitTimeout } from "./errors.ts"
 import { syncDirectory } from "./durable.ts"
 import { sweepAbandonedPackTemporaries } from "./pack-temporaries.ts"
 import { runGit } from "./shell.ts"
+import { safeRemoveSync } from "removely"
 
 /** One owned object repository shared by existing Store and Reader handles. */
 export interface OpenedRemoteRepository extends Disposable {
@@ -337,7 +338,7 @@ export async function sweepDeadKeptCopies(cacheDir: string, report: (line: strin
       continue
     }
     try {
-      fs.rmSync(repo, { recursive: true, force: true })
+      safeRemoveSync(repo, { within: cacheDir, allowedRoots: [cacheDir], allowMissing: true })
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue // another sweep removed it first
       throw error
