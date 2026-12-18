@@ -147,7 +147,7 @@ async function runInChild(body: string, env: NodeJS.ProcessEnv, boundMs: number)
 }
 
 function keptPath(cacheDir: string, source: string): string {
-  return join(cacheDir, `${createHash("sha256").update(source).digest("hex")}.git`)
+  return join(cacheDir, keptRepositoryName(source))
 }
 
 afterEach(() => {
@@ -480,9 +480,10 @@ describe("a kept remote repository", () => {
       const second = await openRemoteRepository(source, { cacheDir })
       second[Symbol.dispose]()
       expect(second.repo).toBe(first.repo)
-      expect(await readdir(cacheDir)).toEqual([`${createHash("sha256").update(source).digest("hex")}.git`])
+      // The file:// spelling and its path are one cache key, so the copy is named for the path.
+      expect(await readdir(cacheDir)).toEqual([`${createHash("sha256").update(fixture.repo).digest("hex")}.git`])
       // hh 34539: the exported name is the one openKept uses, so the backup selection can recognise a kept copy.
-      expect(keptRepositoryName(source)).toBe(`${createHash("sha256").update(source).digest("hex")}.git`)
+      expect(keptRepositoryName(source)).toBe(`${createHash("sha256").update(fixture.repo).digest("hex")}.git`)
     } finally {
       await rm(join(cacheDir, ".."), { recursive: true, force: true })
       await rm(`${fixture.repo}.moved`, { recursive: true, force: true })
@@ -804,7 +805,7 @@ describe("a kept remote repository", () => {
 
       expect(left.repo).toBe(keptPath(cacheDir, source))
       expect(right.repo).toBe(left.repo)
-      expect(await readdir(cacheDir)).toEqual([`${createHash("sha256").update(source).digest("hex")}.git`])
+      expect(await readdir(cacheDir)).toEqual([keptRepositoryName(source)])
     } finally {
       await rm(join(cacheDir, ".."), { recursive: true, force: true })
       await fixture.cleanup()
@@ -827,7 +828,7 @@ describe("a kept remote repository", () => {
       repository[Symbol.dispose]()
 
       expect((await readdir(cacheDir)).sort()).toEqual(
-        [`${createHash("sha256").update(source).digest("hex")}.git`, `.tmp-${process.pid}-live.git`].sort(),
+        [keptRepositoryName(source), `.tmp-${process.pid}-live.git`].sort(),
       )
     } finally {
       await rm(join(cacheDir, ".."), { recursive: true, force: true })

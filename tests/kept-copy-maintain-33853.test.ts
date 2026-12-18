@@ -8,8 +8,8 @@
  * @testonly none
  */
 import { Buffer } from "node:buffer"
-import { createHash } from "node:crypto"
 import { execFile } from "node:child_process"
+import { createHash } from "node:crypto"
 import fs from "node:fs"
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -20,7 +20,13 @@ import { promisify } from "node:util"
 import { afterEach, describe, expect, test } from "vitest"
 
 import { safeRemove } from "removely"
-import { KEPT_STORE_UNINDEXED_PACK_LIMIT, keptStoreMaintenanceReason, maintainStore } from "../src/index.js"
+import {
+  KEPT_STORE_UNINDEXED_PACK_LIMIT,
+  keptRepositoryName,
+  keptStoreMaintenanceReason,
+  maintainStore,
+  openRemoteRepository,
+} from "../src/index.js"
 import { createBareRepo, git, gitWithInput } from "./helpers/git.js"
 
 const cleanups: (() => Promise<void>)[] = []
@@ -152,7 +158,7 @@ async function workspace() {
   cleanups.push(() => safeRemove(dir, { within: tmpdir() }))
   const url = pathToFileURL(fresh.repo).href
   const cacheDir = join(dir, "kept")
-  const kept = join(cacheDir, `${createHash("sha256").update(url).digest("hex")}.git`)
+  const kept = join(cacheDir, keptRepositoryName(url))
   const log = () =>
     promisify(execFile)(
       "bun",
@@ -229,14 +235,31 @@ describe("the gitomic CLI maintains its kept copy before a command reads it (#33
 })
 
 describe("the kept-copy sweep removes only copies whose local source is gone (#45811)", () => {
-  /** A copy exactly as a clone leaves it: a bare repository, named by its source, with that source as origin. */
-  async function copyOf(cacheDir: string, source: string): Promise<string> {
-    const repo = join(cacheDir, `${createHash("sha256").update(source).digest("hex")}.git`)
+  /** A copy exactly as a clone leaves it: a bare repository, named for its source, with that source as origin. */
+  async function copyOf(cacheDir: string, source: string, name = keptRepositoryName(source)): Promise<string> {
+    const repo = join(cacheDir, name)
     await mkdir(repo, { recursive: true })
     await git(repo, "init", "--bare", "--quiet")
     await git(repo, "config", "remote.origin.url", source)
     return repo
   }
+
+  test("one key per repository: adopted, swept, and a busy copy used in place", async () => {
+    const { origin, kept, log } = await workspace()
+    const cacheDir = dirname(kept)
+    const source = pathToFileURL(origin).href
+    const rawName = `${createHash("sha256").update(source).digest("hex")}.git`
+    expect(keptRepositoryName(source)).toBe(keptRepositoryName(origin))
+    const legacy = await copyOf(cacheDir, source, rawName)
+    expect((await openRemoteRepository(source, { cacheDir })).repo).toBe(kept)
+    const twin = await copyOf(cacheDir, source, rawName)
+    expect((await log()).stderr).toContain("removed 1 duplicate kept copy")
+    expect(fs.existsSync(twin)).toBe(false)
+    const busy = await copyOf(`${cacheDir}-busy`, source, rawName)
+    await mkdir(join(busy, "gitomic"), { recursive: true })
+    await writeFile(join(busy, "gitomic", "unpublished-commits"), "held\n")
+    expect((await openRemoteRepository(source, { cacheDir: `${cacheDir}-busy` })).repo).toBe(busy)
+  }, 120_000)
 
   test("gone source removed; a live source, a remote address, an unreachable commit and a journal all stay", async () => {
     const { kept, log } = await workspace()

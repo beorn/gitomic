@@ -19,7 +19,14 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 
 import { logGlobMatches, main, VERBS } from "../src/bin.js"
 import { objectOid } from "../src/git-object.js"
-import { createShellBackend, open, openReader, type CommitMeta, type GitomicBackend } from "../src/index.js"
+import {
+  createShellBackend,
+  keptRepositoryName,
+  open,
+  openReader,
+  type CommitMeta,
+  type GitomicBackend,
+} from "../src/index.js"
 import { createMemBackend } from "../src/mem.js"
 import { createBareRepo, git, gitWithInput } from "./helpers/git.js"
 
@@ -245,7 +252,7 @@ describe("gitomic CLI — the kept copy per URL (--cache-dir, GITOMIC_CACHE_DIR)
     await fixture.cleanup()
   })
 
-  const keptName = () => `${createHash("sha256").update(url).digest("hex")}.git`
+  const keptName = () => keptRepositoryName(url)
 
   /** The source CLI in its own process, as a seat runs it, with git's trace2 events recorded per invocation. */
   function invoke(args: string[], env: Record<string, string> = {}) {

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import fs from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { GitTimeout } from "./errors.ts"
@@ -101,13 +101,72 @@ async function openTemporary(
   }
 }
 
+/** The local absolute path a source names, or `undefined` for any other kind of source. */
+function localPath(source: string): string | undefined {
+  let path = source
+  if (source.startsWith("file://")) {
+    try {
+      const url = new URL(source)
+      if (url.host !== "" || url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "")
+        return undefined
+      path = fileURLToPath(url)
+    } catch {
+      return undefined
+    }
+  }
+  return path.startsWith("/") ? resolve(path) : undefined
+}
+
+/** The realpath of the longest part of `path` that exists, with the rest appended. */
+function realpathPrefix(path: string): string {
+  const rest: string[] = []
+  for (let current = path; ; current = dirname(current)) {
+    try {
+      return join(fs.realpathSync(current), ...rest.reverse())
+    } catch {
+      if (dirname(current) === current) return path
+      rest.push(basename(current))
+    }
+  }
+}
+
+/** The one cache key for a source: the {@link realpathPrefix} of a local path, else the string exactly as given. */
+function cacheKey(source: string): string {
+  const path = localPath(source)
+  return path === undefined ? source : realpathPrefix(path)
+}
+
+/** The directory name a source string hashes to exactly as given. */
+function rawKeptRepositoryName(source: string): string {
+  return `${createHash("sha256").update(source).digest("hex")}.git`
+}
+
 /**
- * The directory name of the kept repository for `source`: the SHA-256 of the source string exactly as given (its
- * configured `remote.origin.url`), plus `.git`. Exported so a reader that must recognise a kept copy, such as hh's
- * backup selection (hh 34539), derives it from this one rule instead of a copy of it.
+ * The directory name of the kept repository for `source`: the SHA-256 of its one cache key ({@link cacheKey}), plus
+ * `.git`. Exported so a reader that must recognise a kept copy, such as hh's backup selection (hh 34539), derives it
+ * from this one rule instead of a copy of it.
  */
 export function keptRepositoryName(source: string): string {
-  return `${createHash("sha256").update(source).digest("hex")}.git`
+  return rawKeptRepositoryName(cacheKey(source))
+}
+
+/**
+ * The copy to open: the one under the key, a raw-named copy renamed to it, or a busy raw-named copy used in place.
+ * A copy a maintainer holds keeps its name and is said on stderr, so the open never builds a second copy beside it.
+ */
+function keptCopyDir(cacheDir: string, source: string, repo: string): string {
+  const legacy = join(cacheDir, rawKeptRepositoryName(source))
+  if (legacy === repo || fs.existsSync(repo) || !fs.existsSync(legacy)) return repo
+  if (copyIsBusy(legacy)) {
+    process.stderr.write(`gitomic: using ${legacy} in place: a maintainer holds it\n`)
+    return legacy
+  }
+  try {
+    fs.renameSync(legacy, repo)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+  }
+  return repo
 }
 
 /**
@@ -122,7 +181,7 @@ async function openKept(
   seed: string | undefined,
   timeoutMs: number,
 ): Promise<OpenedRemoteRepository> {
-  const repo = join(cacheDir, keptRepositoryName(source))
+  const repo = keptCopyDir(cacheDir, source, join(cacheDir, keptRepositoryName(source)))
   const firstCreatedDirectory = fs.mkdirSync(cacheDir, { recursive: true })
   sweepAbandonedBuilds(cacheDir)
   if (!fs.existsSync(repo)) {
@@ -286,6 +345,15 @@ const LEASE_REJECTIONS_JOURNAL = /^lease-rejections\..*\.jsonl$/u
 const UNPUBLISHED_COMMITS = "unpublished-commits"
 const UNPROVEN_COMMITS = "sweep-unproven"
 
+/** A kept copy a maintainer may still be using: a sweep verdict, a lease-rejections journal, or a lock file. */
+function copyIsBusy(repo: string): boolean {
+  const annotations = join(repo, "gitomic")
+  if (fs.existsSync(join(annotations, UNPUBLISHED_COMMITS)) || fs.existsSync(join(annotations, UNPROVEN_COMMITS)))
+    return true
+  if (holdsLeaseRejections(annotations)) return true
+  return KEPT_COPY_LOCKS.some((lock) => fs.existsSync(join(repo, lock)))
+}
+
 /** Remove kept copies whose `file://` source folder no longer exists, when each holds no unpublished commit. */
 export async function sweepDeadKeptCopies(cacheDir: string, report: (line: string) => void): Promise<void> {
   let entries: string[]
@@ -296,6 +364,7 @@ export async function sweepDeadKeptCopies(cacheDir: string, report: (line: strin
     throw error
   }
   let removed = 0
+  let duplicates = 0
   let inspected = 0
   for (const entry of entries) {
     if (!KEPT_REPOSITORY_NAME.test(entry)) continue
@@ -303,7 +372,32 @@ export async function sweepDeadKeptCopies(cacheDir: string, report: (line: strin
     inspected += 1
     const repo = join(cacheDir, entry)
     const source = readKeptOriginUrl(repo)
-    if (source === undefined || !source.startsWith("file://")) continue
+    if (source === undefined) continue
+    // A copy named for anything but its one cache key is removed, so the next open reseeds it under the key; one a
+    // maintainer holds is left alone. Only a source that resolves completely is judged: a gone one belongs to the
+    // dead-source branch below.
+    const path = localPath(source)
+    let resolved: string | undefined
+    if (path !== undefined) {
+      try {
+        resolved = fs.realpathSync(path)
+      } catch {
+        resolved = undefined
+      }
+    }
+    const canonical = resolved === undefined ? repo : join(cacheDir, rawKeptRepositoryName(resolved))
+    if (canonical !== repo) {
+      if (copyIsBusy(repo)) continue
+      try {
+        safeRemoveSync(repo, { within: cacheDir, allowedRoots: [cacheDir], allowMissing: true })
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+        continue // another sweep removed it first
+      }
+      duplicates += 1
+      continue
+    }
+    if (!source.startsWith("file://")) continue
     let folder: string
     try {
       folder = fileURLToPath(source)
@@ -312,11 +406,7 @@ export async function sweepDeadKeptCopies(cacheDir: string, report: (line: strin
     }
     if (fs.existsSync(folder)) continue
     const annotations = join(repo, "gitomic")
-    if (fs.existsSync(join(annotations, UNPUBLISHED_COMMITS)) || fs.existsSync(join(annotations, UNPROVEN_COMMITS))) {
-      continue
-    }
-    if (holdsLeaseRejections(annotations)) continue
-    if (KEPT_COPY_LOCKS.some((lock) => fs.existsSync(join(repo, lock)))) continue
+    if (copyIsBusy(repo)) continue
     const proof = await unreachableCommits(repo)
     if ("problem" in proof) {
       annotate(annotations, UNPROVEN_COMMITS, proof.problem)
@@ -347,6 +437,12 @@ export async function sweepDeadKeptCopies(cacheDir: string, report: (line: strin
   }
   if (removed > 0) {
     report(`gitomic: removed ${removed} kept cop${removed === 1 ? "y" : "ies"} whose file:// source folder is gone\n`)
+  }
+  if (duplicates > 0) {
+    report(
+      `gitomic: removed ${duplicates} duplicate kept cop${duplicates === 1 ? "y" : "ies"} of a repository kept under ` +
+        `its one cache key\n`,
+    )
   }
 }
 
