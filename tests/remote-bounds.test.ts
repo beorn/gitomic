@@ -831,6 +831,7 @@ describe("a kept remote repository", () => {
         [keptRepositoryName(source), `.tmp-${process.pid}-live.git`].sort(),
       )
     } finally {
+      // raw-delete-allow: this test's own mkdtemp cache tree; gitomic is standalone and takes no removely dependency
       await rm(join(cacheDir, ".."), { recursive: true, force: true })
       await fixture.cleanup()
     }

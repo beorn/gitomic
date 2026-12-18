@@ -111,6 +111,7 @@ function localPath(source: string): string | undefined {
         return undefined
       path = fileURLToPath(url)
     } catch {
+      // silent-fallback-allow: a malformed file:// URL names no local path; callers treat it as any other source.
       return undefined
     }
   }
