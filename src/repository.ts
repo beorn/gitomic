@@ -151,6 +151,18 @@ export function keptRepositoryName(source: string): string {
 }
 
 /**
+ * The directory of `source`'s kept copy under `cacheDir` as it sits now: the key-named copy when it exists, else the
+ * raw-named copy a maintainer still holds, else the key name the next build would use. Reads only: it renames nothing
+ * and builds nothing, so a reader that must name the store asks this rather than deriving the key alone.
+ */
+export function keptCopyPath(cacheDir: string, source: string): string {
+  const keyed = join(cacheDir, keptRepositoryName(source))
+  if (fs.existsSync(keyed)) return keyed
+  const raw = join(cacheDir, rawKeptRepositoryName(source))
+  return fs.existsSync(raw) ? raw : keyed
+}
+
+/**
  * The copy to open: the one under the key, a raw-named copy renamed to it, or a busy raw-named copy used in place.
  * A copy a maintainer holds keeps its name and is said on stderr, so the open never builds a second copy beside it.
  */

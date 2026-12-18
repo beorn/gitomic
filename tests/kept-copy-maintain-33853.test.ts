@@ -22,6 +22,7 @@ import { afterEach, describe, expect, test } from "vitest"
 import { safeRemove } from "removely"
 import {
   KEPT_STORE_UNINDEXED_PACK_LIMIT,
+  keptCopyPath,
   keptRepositoryName,
   keptStoreMaintenanceReason,
   maintainStore,
@@ -260,6 +261,23 @@ describe("the kept-copy sweep removes only copies whose local source is gone (#4
     await writeFile(join(busy, "gitomic", "unpublished-commits"), "held\n")
     expect((await openRemoteRepository(source, { cacheDir: `${cacheDir}-busy` })).repo).toBe(busy)
   }, 120_000)
+
+  test("keptCopyPath names the copy a reader can open: keyed, else the raw name, else the key a build would use", async () => {
+    const cacheDir = await mkdtemp(join(tmpdir(), "gitomic-copy-path-"))
+    cleanups.push(() => safeRemove(cacheDir, { within: tmpdir() }))
+    const source = pathToFileURL(join(cacheDir, "source.git")).href
+    const keyed = join(cacheDir, keptRepositoryName(source))
+    const raw = join(cacheDir, `${createHash("sha256").update(source).digest("hex")}.git`)
+    expect(raw).not.toBe(keyed)
+    // Nothing built yet: the name the next build would use.
+    expect(keptCopyPath(cacheDir, source)).toBe(keyed)
+    // A maintainer's raw-named copy is named as it sits, so a reader opens it instead of missing it.
+    await mkdir(raw, { recursive: true })
+    expect(keptCopyPath(cacheDir, source)).toBe(raw)
+    // The key-named copy wins once it exists.
+    await mkdir(keyed, { recursive: true })
+    expect(keptCopyPath(cacheDir, source)).toBe(keyed)
+  })
 
   test("gone source removed; a live source, a remote address, an unreachable commit and a journal all stay", async () => {
     const { kept, log } = await workspace()

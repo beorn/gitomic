@@ -155,6 +155,7 @@ export {
   type WriteCommitStats,
 } from "./shell.ts"
 export {
+  keptCopyPath,
   keptRepositoryName,
   openRemoteRepository,
   type OpenedRemoteRepository,
