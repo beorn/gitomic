@@ -3461,9 +3461,9 @@ async function releaseScratchRef(
       await syncRefs(repo, [{ ref: scratch, oid: null, expect: temporary }])
     }
   } catch (error) {
+    if (primary === undefined) throw error
     const detail = error instanceof Error ? error.message : String(error)
     process.stderr.write(`gitomic: in ${repo}: ${detail}\n`)
-    if (primary === undefined) throw error
   }
 }
 
