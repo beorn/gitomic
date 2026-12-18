@@ -314,7 +314,7 @@ async function assertKeptOrigin(source: string, repo: string, timeoutMs: number)
   }
   const origin = await runGit(["--git-dir", repo, "config", "--get", "remote.origin.url"], { timeoutMs })
   const recorded = origin.stdout.toString("utf8").trim()
-  if (origin.code !== 0 || recorded !== source) {
+  if (origin.code !== 0 || cacheKey(recorded) !== cacheKey(source)) {
     throw new Error(
       `${JSON.stringify(source)}: the kept repository ${repo} records origin ${JSON.stringify(recorded)}; ` +
         "remove it or choose another cacheDir",
