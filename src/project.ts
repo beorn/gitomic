@@ -76,7 +76,7 @@ function readonlyArgs(args: readonly string[]): string[] {
 }
 
 export interface CheckoutSyncRequest {
-  /** On-demand recovery retains genuine stages; ordinary projections keep their existing admission. */
+  /** The explicit on-demand pass over a dead writer's leftovers, with the same admission as an ordinary projection. */
   readonly recovery?: true | undefined
   /** Exact child environment; omission inherits process.env. Private Git overlays win. */
   readonly baseEnv?: NodeJS.ProcessEnv | undefined
@@ -133,8 +133,6 @@ export type CheckoutSyncOutcome =
       readonly ok: true
       readonly kind: "synchronized"
       readonly dirtyPaths: readonly string[]
-      /** The ancestor whose tree the index still held; it was carried forward first (25393). */
-      readonly repairedIndexFrom?: string
       /**
        * Paths whose checkout bytes were an intermediate commit's blob of this same path and were replaced from the
        * index before the merge (39567). Named so the caller logs one line each; every replaced byte is in history.
@@ -182,12 +180,14 @@ export type CheckoutSyncOutcome =
       readonly lockAgeMs: number | null
     }
   /** The merge ran but the resulting dirt could not be read back. */
-  | { readonly ok: false; readonly kind: "dirt-unverifiable"; readonly error: string }
-  /**
-   * hh #42693 (@cto 0fbd92d2 B): a refusal after staging could not put the index back, even after retrying past
-   * another git's index.lock for UNDO_INDEX_LOCK_RETRY_MS. The index holds `paths` staged over `stagedOver`, the
-   * commit the ref still names. Never a wait to retry quietly: a person (or `km daemon recover-checkout`) must act.
-   */
+  | {
+      readonly ok: false
+      readonly kind: "dirt-unverifiable"
+      readonly error: string
+      /** The literal paths staged against the tip, when the refusal is the index admission. */
+      readonly paths?: readonly string[]
+    }
+  /** A refusal after staging could not put the index back; the index holds `paths` staged over `stagedOver`. */
   | {
       readonly ok: false
       readonly kind: "undo-failed"
@@ -332,7 +332,7 @@ function undoFailed(
     cause: cause.kind,
     error:
       `undo-failed: index staged over ${ref} (${stagedOver}) at [${shown}]: the undo could not run (${undo}). ` +
-      `Restore the index with \`km daemon recover-checkout\` or by hand before projecting again. ` +
+      `The index still holds that stage; resolve it by hand before projecting again. ` +
       `The ${cause.kind} refusal that needed the undo: ${cause.error}`,
   }
 }
@@ -635,15 +635,8 @@ type IndexCarry =
   | {
       readonly ok: true
       readonly expectedDirtyPaths: string[]
-      readonly repairedIndexFrom?: string
       readonly normalized?: NormalizedIndexProof
-      /**
-       * A tree-ish whose tree the index holds exactly, when the carry left it there. It is the base the projection's
-       * `read-tree -m -u` must run against: a projection that re-enters after its own probe already moved the index
-       * onto `to` (a directory<->file swap in particular) is refused by a merge against `from`, because the stale base
-       * disagrees with the index STRUCTURALLY while losing nothing. Unset when no commit's tree was matched (the walk
-       * branch, which merges before returning).
-       */
+      /** A tree-ish whose tree the index holds exactly, when the carry left it there. */
       readonly indexBase?: string
     }
   | { readonly ok: false; readonly outcome: Extract<CheckoutSyncOutcome, { readonly ok: false }> }
@@ -654,7 +647,6 @@ interface NormalizedIndexProof {
   readonly indexHash: string
   readonly paths: readonly CapturedPath[]
   readonly preserved: readonly CapturedPath[]
-  readonly retained?: readonly { readonly path: string; readonly entry: string }[]
 }
 
 function indexHash(path: string): string {
@@ -668,7 +660,6 @@ function proveNormalizedIndex(
   index: { tree: string; indexPath: string; indexHash: string },
   expected: readonly string[],
   baseEnv?: NodeJS.ProcessEnv,
-  recovery?: true,
 ): NormalizedIndexProof | undefined {
   const delta = git(
     repoRoot,
@@ -678,30 +669,16 @@ function proveNormalizedIndex(
   )
   if (delta.status !== 0) throw new Error(`cannot read normalized index differences: ${gitDetail(delta)}`)
   const paths: CapturedPath[] = []
-  const retained: { path: string; entry: string }[] = []
   for (const path of nulPaths(delta.stdout)) {
     const baseline = baselinePath(repoRoot, tip, path, baseEnv)
     const staged = baselinePath(repoRoot, index.tree, path, baseEnv)
     const raw = readCapturedPath(repoRoot, path)
-    const retain = () => {
-      if (recovery !== true) return false
-      const entry = git(
-        repoRoot,
-        readonlyArgs(["ls-files", "--stage", "-z", "--", `:(literal)${path}`]),
-        undefined,
-        baseEnv,
-      )
-      if (entry.status !== 0) throw new Error(`cannot read retained staged path ${path}: ${gitDetail(entry)}`)
-      retained.push({ path, entry: entry.stdout })
-      return true
-    }
     if (
       baseline.kind !== "regular" ||
       staged.kind !== "regular" ||
       baseline.mode !== staged.mode ||
       !capturesEqual(raw, baseline)
     ) {
-      if (retain()) continue
       return undefined
     }
     const normalized = gitWithInput(
@@ -716,57 +693,16 @@ function proveNormalizedIndex(
       throw new Error(`cannot hash normalized index path ${path}: ${gitDetail(normalized)}; ${gitDetail(indexed)}`)
     }
     if (normalized.stdout === "" || normalized.stdout !== indexed.stdout) {
-      if (retain()) continue
       return undefined
     }
     paths.push(raw)
   }
-  if (paths.length === 0 && recovery !== true) return undefined
-  let tree = index.tree
-  if (recovery === true) {
-    const scratch = mkdtempSync(join(dirname(index.indexPath), "gitomic-recovery-index-"))
-    const scratchIndex = join(scratch, "index")
-    try {
-      const run = (args: readonly string[]) => {
-        const result = gitWithInput(
-          repoRoot,
-          ["-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", ...args],
-          Buffer.alloc(0),
-          { GIT_INDEX_FILE: scratchIndex },
-          baseEnv,
-        )
-        if (result.status !== 0) throw new Error(`cannot build recovery baseline: ${gitDetail(result)}`)
-        return result.stdout
-      }
-      run(["read-tree", tip])
-      for (const capture of paths) {
-        const entry = git(
-          repoRoot,
-          readonlyArgs(["ls-tree", "-z", index.tree, "--", `:(literal)${capture.path}`]),
-          undefined,
-          baseEnv,
-        )
-        if (entry.status !== 0) {
-          throw new Error(`cannot read normalized baseline path ${capture.path}: ${gitDetail(entry)}`)
-        }
-        const [mode, , oid] = entry.stdout.slice(0, entry.stdout.indexOf("\t")).split(" ")
-        if (!mode || !oid) throw new Error(`missing normalized baseline path ${capture.path}`)
-        run(["update-index", "--add", "--cacheinfo", `${mode},${oid},${capture.path}`])
-      }
-      tree = run(["write-tree"])
-      if (!tree) throw new Error("recovery baseline tree is empty")
-    } finally {
-      // raw-delete-allow: remove only this call's mkdtemp recovery-index scratch; standalone Gitomic has no runtime removely dependency
-      rmSync(scratch, { recursive: true, force: true })
-    }
-  }
+  if (paths.length === 0) return undefined
   const resolved = new Set(paths.map((capture) => capture.path))
   return {
     ...index,
-    tree,
     paths,
     preserved: expected.filter((path) => !resolved.has(path)).map((path) => readCapturedPath(repoRoot, path)),
-    ...(recovery === true ? { retained } : {}),
   }
 }
 
@@ -872,25 +808,8 @@ function verifyNormalizedMerge(
   proof: NormalizedIndexProof,
   baseEnv?: NodeJS.ProcessEnv,
 ): void {
-  const exclusions = proof.retained?.map(({ path }) => `:(exclude,literal)${path}`) ?? []
-  const indexed = git(
-    repoRoot,
-    readonlyArgs(["diff-index", "--cached", "--quiet", to, "--", ".", ...exclusions]),
-    undefined,
-    baseEnv,
-  )
+  const indexed = git(repoRoot, readonlyArgs(["diff-index", "--cached", "--quiet", to, "--"]), undefined, baseEnv)
   if (indexed.status !== 0) throw new Error(`target index differs after normalized merge: ${gitDetail(indexed)}`)
-  for (const { path, entry } of proof.retained ?? []) {
-    const current = git(
-      repoRoot,
-      readonlyArgs(["ls-files", "--stage", "-z", "--", `:(literal)${path}`]),
-      undefined,
-      baseEnv,
-    )
-    if (current.status !== 0 || current.stdout !== entry) {
-      throw new Error(`retained staged path ${path} changed during recovery`)
-    }
-  }
   for (const capture of proof.preserved) {
     if (!capturesEqual(capture, readCapturedPath(repoRoot, capture.path))) {
       throw new Error(`preserved checkout path ${capture.path} changed during normalized merge`)
@@ -898,35 +817,12 @@ function verifyNormalizedMerge(
   }
 }
 
-/** More staged paths than this are never judged path by path: the index refuses as before. */
-const LANDED_STAGED_PATHS_MAX = 1000
-
-/**
- * #42690 (@chief 51a36187): a writer's own projection that staged a landed path's new content and stopped leaves the
- * index at `tip`'s tree plus those paths — no commit's tree, so the ancestor walk finds nothing and every projection
- * refused forever (live 2026-12-09 05:40Z, /hh). When the projection target `to` descends from `tip` and EVERY path the
- * index stages against `tip` already holds its entry (mode and blob, or absence) at `to`, the staged content is that
- * landing's own and nothing local is at stake: the two-way merge from `tip` keeps an entry that already equals the
- * target's. Any other staged path, or any read that fails, keeps the refusal.
- */
-function stagedPathsAlreadyLanded(
+/** The literal paths staged against `tip`, or the failed read that stopped the refusal from naming them. */
+function stagedPathsAgainst(
   repoRoot: string,
   tip: string,
-  to: string | undefined,
   baseEnv?: NodeJS.ProcessEnv,
-):
-  | { readonly kind: "landed" }
-  | { readonly kind: "not-landed" }
-  | { readonly kind: "unreadable"; readonly detail: string } {
-  if (to === undefined || to === tip) return { kind: "not-landed" }
-  const forward = git(repoRoot, readonlyArgs(["merge-base", "--is-ancestor", tip, to]), undefined, baseEnv)
-  if (forward.status === 1) return { kind: "not-landed" }
-  if (forward.status !== 0) {
-    return {
-      kind: "unreadable",
-      detail: `whether ${to} descends from ${tip} could not be read (${gitDetail(forward)})`,
-    }
-  }
+): { readonly ok: true; readonly paths: readonly string[] } | { readonly ok: false; readonly detail: string } {
   const staged = git(
     repoRoot,
     readonlyArgs(["diff-index", "--cached", "--name-only", "-z", tip, "--"]),
@@ -934,98 +830,12 @@ function stagedPathsAlreadyLanded(
     baseEnv,
   )
   if (staged.status !== 0) {
-    return { kind: "unreadable", detail: `the paths staged against ${tip} could not be read (${gitDetail(staged)})` }
+    return { ok: false, detail: `the paths staged against ${tip} could not be read (${gitDetail(staged)})` }
   }
-  const paths = nulPaths(staged.stdout)
-  if (paths.length === 0 || paths.length > LANDED_STAGED_PATHS_MAX) return { kind: "not-landed" }
-  const atTarget = git(
-    repoRoot,
-    readonlyArgs(["diff-index", "--cached", "--quiet", to, "--", ...paths.map((path) => `:(literal)${path}`)]),
-    undefined,
-    baseEnv,
-  )
-  if (atTarget.status === 0) return { kind: "landed" }
-  if (atTarget.status === 1) return { kind: "not-landed" }
-  return { kind: "unreadable", detail: `the staged paths could not be compared with ${to} (${gitDetail(atTarget)})` }
+  return { ok: true, paths: nulPaths(staged.stdout) }
 }
 
-/** How many of `tip`'s first-parent ancestors an index cut off after its authored stage is compared with. */
-const AUTHORED_STAGE_ANCESTORS_MAX = 64
-
-/**
- * hh #43302 (live /hh 2026-12-10 05:13:23Z): a projection moves the ref, stages the landing's authored paths, then its
- * real-index merge can lose another git's index.lock. The index then holds the old tip's tree plus the authored entries
- * of `tip`: no commit's tree, so the ancestor walk finds nothing. Find the recent first-parent ancestor whose entries
- * the index holds on EVERY path where it differs from `tip`: everything staged is then either `tip`'s own or that
- * ancestor's committed content, never a local edit, and the carry may bring it forward from that ancestor. A path
- * staged with content no such ancestor holds, or any failed read, keeps the refusal.
- */
-function authoredStageAncestor(
-  repoRoot: string,
-  tip: string,
-  baseEnv?: NodeJS.ProcessEnv,
-):
-  | { readonly kind: "found"; readonly ancestor: string }
-  | { readonly kind: "none" }
-  | { readonly kind: "unreadable"; readonly detail: string } {
-  const staged = git(
-    repoRoot,
-    readonlyArgs(["diff-index", "--cached", "--name-only", "-z", tip, "--"]),
-    undefined,
-    baseEnv,
-  )
-  if (staged.status !== 0) {
-    return { kind: "unreadable", detail: `the paths staged against ${tip} could not be read (${gitDetail(staged)})` }
-  }
-  const paths = nulPaths(staged.stdout)
-  if (paths.length === 0 || paths.length > LANDED_STAGED_PATHS_MAX) return { kind: "none" }
-  const walk = git(
-    repoRoot,
-    readonlyArgs(["rev-list", "--first-parent", "--skip=1", `--max-count=${AUTHORED_STAGE_ANCESTORS_MAX}`, tip, "--"]),
-    undefined,
-    baseEnv,
-  )
-  if (walk.status !== 0) {
-    return { kind: "unreadable", detail: `the first-parent ancestors of ${tip} could not be read (${gitDetail(walk)})` }
-  }
-  const pathspec = paths.map((path) => `:(literal)${path}`)
-  for (const ancestor of walk.stdout.split("\n").filter(Boolean)) {
-    const same = git(
-      repoRoot,
-      readonlyArgs(["diff-index", "--cached", "--quiet", ancestor, "--", ...pathspec]),
-      undefined,
-      baseEnv,
-    )
-    if (same.status === 0) return { kind: "found", ancestor }
-    if (same.status !== 1) {
-      return {
-        kind: "unreadable",
-        detail: `the staged paths could not be compared with ${ancestor} (${gitDetail(same)})`,
-      }
-    }
-  }
-  return { kind: "none" }
-}
-
-/**
- * Bring an index that still holds an ANCESTOR's tree forward to `tip`, before any projection judges the ref.
- *
- * A commit that advanced the ref while its own checkout update was refused (25393: a hook commit that lost the
- * index.lock race) leaves the index at its parent, and `gitomic apply` commits without the index, so any number of
- * later landings can leave it further behind. The index's tree id is matched against `tip`'s first-parent history in
- * ONE walk, with no depth cliff; the first match is carried forward by the conditional two-way merge every projection
- * uses, so unrelated dirt survives and an edit to a path the skipped commits wrote refuses. An index already at
- * `tip`, or at `alreadyAt` (a projection re-running after its probe merge), needs nothing. An index that holds no
- * ancestor's tree normally carries staged changes no projection may overwrite. On a fast-forward only, an index
- * proved to contain solely Git's normalization of raw HEAD bytes supplies the old merge tree without a preliminary
- * index rewrite. The raw paths and index file are reverified immediately before that merge. `expectedDirtyPaths`
- * comes back without the paths the repair resolved.
- *
- * Reading the index never takes `.git/index.lock`: another git may hold it at any moment (a hook commit), and a
- * projector that took it would both refuse while that git runs and collide with it, which is how an index is left
- * behind in the first place. The healthy path compares with `diff-index --cached`, which is lock-free; only when the
- * index matches neither `tip` nor `alreadyAt` is its tree id read, by `write-tree` over a COPY of the index.
- */
+/** Trust the index only when it holds the tree of the commit it is compared with. */
 function carryIndexTo(
   repoRoot: string,
   tip: string,
@@ -1033,11 +843,10 @@ function carryIndexTo(
   expectedDirtyPaths: readonly string[],
   alreadyAt?: string,
   baseEnv?: NodeJS.ProcessEnv,
-  recovery?: true,
 ): IndexCarry {
-  const refuse = (error: string): IndexCarry => ({
+  const refuse = (error: string, paths?: readonly string[]): IndexCarry => ({
     ok: false,
-    outcome: { ok: false, kind: "dirt-unverifiable", error },
+    outcome: { ok: false, kind: "dirt-unverifiable", error, ...(paths === undefined ? {} : { paths }) },
   })
   const expected = [...expectedDirtyPaths]
   for (const commit of alreadyAt === undefined ? [tip] : [tip, alreadyAt]) {
@@ -1057,146 +866,36 @@ function carryIndexTo(
         "Nothing was changed.",
     )
   }
-  // Already-current needs its own proof; this class only enables an actual fast-forward.
-  let unclassifiedRecovery: IndexCarry | undefined
-  if (alreadyAt !== undefined && (alreadyAt !== tip || recovery === true)) {
+  if (alreadyAt !== undefined && alreadyAt !== tip) {
     try {
-      const normalized = proveNormalizedIndex(repoRoot, tip, indexTree, expected, baseEnv, recovery)
+      const normalized = proveNormalizedIndex(repoRoot, tip, indexTree, expected, baseEnv)
       if (normalized !== undefined) {
         const resolved = new Set(normalized.paths.map((capture) => capture.path))
-        const candidate: IndexCarry = {
+        return {
           ok: true,
           expectedDirtyPaths: expected.filter((path) => !resolved.has(path)),
           normalized,
           indexBase: normalized.tree,
         }
-        // With no representation change, an old index tree must first retain its existing ancestor provenance.
-        if (recovery === true && normalized.paths.length === 0) unclassifiedRecovery = candidate
-        else return candidate
       }
     } catch (error) {
       return refuse(`${ref} in ${repoRoot}: normalization proof failed (${String(error)}). Nothing was changed.`)
     }
   }
-  let scanned = 0
-  let match: string | undefined
-  for (let window = 0; match === undefined; window += 1) {
-    const count = walkWindow(window)
-    const page = git(
-      repoRoot,
-      readonlyArgs([
-        "rev-list",
-        "--first-parent",
-        "--no-commit-header",
-        "--format=%H %T",
-        `--max-count=${count}`,
-        `--skip=${scanned}`,
-        tip,
-        "--",
-      ]),
-      count * WALK_LINE_BYTES_MAX,
-      baseEnv,
-    )
-    if (page.status !== 0) {
-      return refuse(`${ref} in the checkout ${repoRoot}: the history of ${tip} could not be read (${gitDetail(page)}).`)
-    }
-    const lines = page.stdout.split("\n").filter(Boolean)
-    scanned += lines.length
-    match = lines.find((line) => line.endsWith(` ${indexTree.tree}`))
-    if (match === undefined && lines.length < count) break
-  }
-  if (match === undefined) {
-    if (unclassifiedRecovery !== undefined) return unclassifiedRecovery
-    const landed = stagedPathsAlreadyLanded(repoRoot, tip, alreadyAt, baseEnv)
-    if (landed.kind === "landed") return { ok: true, expectedDirtyPaths: expected }
-    if (landed.kind === "unreadable") {
-      return refuse(`${ref} in the checkout ${repoRoot}: ${landed.detail}. Nothing was changed.`)
-    }
-    const cutOff = authoredStageAncestor(repoRoot, tip, baseEnv)
-    if (cutOff.kind === "unreadable") {
-      return refuse(`${ref} in the checkout ${repoRoot}: ${cutOff.detail}. Nothing was changed.`)
-    }
-    if (cutOff.kind === "found") match = `${cutOff.ancestor} `
-  }
-  if (match === undefined) {
-    return refuse(
-      `${ref} in the checkout ${repoRoot}: the index holds neither ${tip}'s tree nor that of any of its ` +
-        `${scanned - 1} first-parent ancestors, nor, on every path it stages, the entries of one of the nearest ` +
-        `${AUTHORED_STAGE_ANCESTORS_MAX}, so it carries staged changes no projection may overwrite. ` +
-        "Nothing was changed; project again once the index holds one of those trees.",
-    )
-  }
-  const ancestor = match.slice(0, match.indexOf(" "))
-  if (ancestor === tip) return { ok: true, expectedDirtyPaths: expected }
-  const delta = git(repoRoot, readonlyArgs(["diff", "--name-only", "-z", ancestor, tip, "--"]), undefined, baseEnv)
-  if (delta.status !== 0) {
-    return refuse(
-      `${ref} in the checkout ${repoRoot}: the paths between ${ancestor} and ${tip} could not be read ` +
-        `(${gitDetail(delta)}). Nothing was changed.`,
-    )
-  }
-  if (recovery === true) {
-    try {
-      verifyRecoveryContent(repoRoot, tip, ancestor, tip, baseEnv)
-    } catch (error) {
-      return refuse(`${ref} in ${repoRoot}: ${String(error)}. Nothing was changed.`)
-    }
-  }
-  // The expected paths also include the stale index's changes against `tip`. Use the skipped commits' delta to
-  // distinguish those paths from other dirt before carrying the index forward.
-  const matching = matchingLandingDirt(repoRoot, ancestor, tip, nulPaths(delta.stdout), baseEnv)
-  if (!matching.ok) return refuse(`${ref} in ${repoRoot}: ${matching.detail}. Nothing was changed.`)
-  const restoredFrom = restoreStaleRendered(repoRoot, matching.staleRendered, baseEnv)
-  if (!restoredFrom.ok) return refuse(`${ref} in ${repoRoot}: ${restoredFrom.detail}. Nothing was changed.`)
-  const staged = stageAuthoredPaths(repoRoot, ref, ancestor, tip, matching.paths, expected, baseEnv)
-  if (!staged.ok) return { ok: false, outcome: staged.outcome }
-  if (recovery === true) {
-    try {
-      verifyRecoveryContent(repoRoot, tip, staged.mergeBase ?? ancestor, tip, baseEnv)
-    } catch (error) {
-      const rollback = unstageAuthoredPaths(repoRoot, ancestor, matching.paths, baseEnv)
-      return refuse(
-        `${ref} in ${repoRoot}: ${String(error)}. Matching-path staging was attempted; ${rollback === undefined ? "the staged entries were restored" : `restoring staged entries failed: ${rollback}`}. No transition ran.`,
-      )
-    }
-  }
-  journalIndex(
-    repoRoot,
-    { site: "carryIndexTo", command: "read-tree -m -u", ref, from: staged.mergeBase ?? ancestor, to: tip },
-    baseEnv,
+  const staged = stagedPathsAgainst(repoRoot, tip, baseEnv)
+  if (!staged.ok) return refuse(`${ref} in the checkout ${repoRoot}: ${staged.detail}. Nothing was changed.`)
+  const target = alreadyAt ?? tip
+  const compared =
+    alreadyAt === undefined || alreadyAt === tip
+      ? `the index does not hold ${tip}'s tree`
+      : `the index holds neither ${tip}'s tree nor ${alreadyAt}'s tree`
+  return refuse(
+    `${ref} in the checkout ${repoRoot}: the local tip is ${tip}, the requested target is ${target}, and ${compared}; ` +
+      `the index carries staged changes no projection may overwrite: [${staged.paths.join(", ")}]. ` +
+      "The index and working tree were not changed. Resolve the intended index state by hand, then project again.",
+    staged.paths,
   )
-  const merged = git(repoRoot, ["read-tree", "-m", "-u", staged.mergeBase ?? ancestor, tip], undefined, baseEnv)
-  if (merged.status !== 0) {
-    const unstaged = unstageAuthoredPaths(repoRoot, ancestor, matching.paths, baseEnv)
-    const failed = classifyReadTreeFailure(merged, expected, {
-      refused: (detail) =>
-        `${ref} in the checkout ${repoRoot} is at ${tip}, but its index still holds ${ancestor}'s tree and could ` +
-        `not be brought forward without overwriting an uncommitted local edit (${detail}). The index ` +
-        `and working tree are unchanged.`,
-      locked: ({ lockPath, lockAge, detail }) =>
-        `${ref} in the checkout ${repoRoot} is at ${tip}, but its index still holds ${ancestor}'s tree and could ` +
-        `not be brought forward: another git process holds ${lockPath} (${lockAge}; ${detail}). No dirt was ` +
-        `weighed; the index and working tree are unchanged.`,
-    })
-    return {
-      ok: false,
-      outcome: unstaged === undefined ? failed : undoFailed(ref, ancestor, matching.paths, unstaged, failed),
-    }
-  }
-  const resolved = new Set(nulPaths(delta.stdout))
-  return { ok: true, expectedDirtyPaths: expected.filter((path) => !resolved.has(path)), repairedIndexFrom: ancestor }
 }
-
-/**
- * The first-parent walk's windows, in commits. An index a few commits behind is the common case, so the first window
- * is small; later ones grow so a long history costs few processes. The walk stops at the match, so its cost is bounded
- * by how far behind the index is, never by the length of the history.
- */
-function walkWindow(index: number): number {
-  return index === 0 ? 256 : index === 1 ? 4_096 : 10_000
-}
-/** One `%H %T` line: two sha256 ids, a space and a newline, rounded up. */
-const WALK_LINE_BYTES_MAX = 160
 
 function actualIndexPath(
   repoRoot: string,
@@ -1932,15 +1631,14 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
         gitDetail: "the index lock was held with the ref already at the landing",
         lockPath,
         lockAgeMs,
-        error: `${held}; an old lock is a dead writer's, and \`km daemon recover-checkout\` reads what it left.`,
+        error: `${held}; an old lock is a dead writer's, so a person clears it or resolves the checkout by hand.`,
       }
     }
   }
 
   // The index must hold `from` (or already `to`) before the two-way merge can be trusted: carry a stale one forward.
-  const carried = carryIndexTo(repoRoot, from, ref, request.expectedDirtyPaths, to, baseEnv, request.recovery)
+  const carried = carryIndexTo(repoRoot, from, ref, request.expectedDirtyPaths, to, baseEnv)
   if (!carried.ok) return carried.outcome
-  const repaired = carried.repairedIndexFrom === undefined ? {} : { repairedIndexFrom: carried.repairedIndexFrom }
   const matching =
     from === to
       ? { ok: true as const, paths: [], blockers: [], staleRendered: [] }
@@ -2032,37 +1730,15 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
     }
     // Current is a claim about the index too: HEAD at `to` over an index that holds some other tree is the
     // stale checkout 25393 reported as current.
-    if (normalized?.retained !== undefined) {
-      try {
-        verifyNormalizedMerge(repoRoot, to, normalized, baseEnv)
-      } catch (error) {
-        return {
-          ok: false,
-          kind: "dirt-unverifiable",
-          error: `${ref} in ${repoRoot}: ${String(error)}. Nothing was changed.`,
-        }
-      }
-    } else {
-      const indexed = git(repoRoot, readonlyArgs(["diff-index", "--cached", "--quiet", to, "--"]), undefined, baseEnv)
-      if (indexed.status !== 0) {
-        return {
-          ok: false,
-          kind: "dirt-unverifiable",
-          error:
-            `${ref} in the checkout ${repoRoot} is at ${to}, but its index ` +
-            `${indexed.status === 1 ? `does not hold ${to}'s tree` : `could not be compared with ${to} (${gitDetail(indexed)})`}, ` +
-            "so the checkout is not current. Nothing was changed.",
-        }
-      }
-    }
-    // A repaired index DID move, so the outcome says so: current only when nothing was brought forward.
-    if (carried.repairedIndexFrom !== undefined) {
+    const indexed = git(repoRoot, readonlyArgs(["diff-index", "--cached", "--quiet", to, "--"]), undefined, baseEnv)
+    if (indexed.status !== 0) {
       return {
-        ok: true,
-        kind: "synchronized",
-        dirtyPaths: current.paths,
-        repairedIndexFrom: carried.repairedIndexFrom,
-        ...restoredFacts,
+        ok: false,
+        kind: "dirt-unverifiable",
+        error:
+          `${ref} in the checkout ${repoRoot} is at ${to}, but its index ` +
+          `${indexed.status === 1 ? `does not hold ${to}'s tree` : `could not be compared with ${to} (${gitDetail(indexed)})`}, ` +
+          "so the checkout is not current. Nothing was changed.",
       }
     }
     return { ok: true, kind: "already-current", dirtyPaths: current.paths }
@@ -2161,13 +1837,12 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
       ok: true,
       kind: "synchronized",
       dirtyPaths: expected,
-      ...repaired,
       ...restoredFacts,
       deferredDirtCheck: check,
     }
   }
   const verified = verifyCheckoutDirt(check)
-  return verified.ok ? { ...verified, ...repaired, ...restoredFacts } : verified
+  return verified.ok ? { ...verified, ...restoredFacts } : verified
 }
 
 /**
@@ -2375,31 +2050,39 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
     }
   }
   const localTip = localTipRead.stdout
-  // Carry an index left at any ancestor's tree forward to the local tip FIRST (25393): an object-side writer that
-  // advanced the ref mid-flight leaves the index at an ancestor, which the search finds. From here on the index holds `localTip`, so every merge below starts there.
-  const carried = carryIndexTo(repoRoot, localTip, ref, request.expectedDirtyPaths, to, undefined, request.recovery)
+  // The receipt's tree is a clean start only while the receipt is the tip's landing or ahead of the tip.
+  const supersedesReceipt = git(repoRoot, readonlyArgs(["merge-base", "--is-ancestor", to, localTip]))
+  if (supersedesReceipt.status !== 0 && supersedesReceipt.status !== 1) {
+    return {
+      ok: false,
+      kind: "ancestry-unverifiable",
+      error:
+        `${ref} in the checkout ${repoRoot}: the order between local ${localTip} and commit ${to} could not be ` +
+        `decided (${gitDetail(supersedesReceipt)}). Nothing was changed.`,
+    }
+  }
+  // The index must hold the actual local tip's tree, or the landing's when this projection may still bring the tip to it.
+  const carried = carryIndexTo(
+    repoRoot,
+    localTip,
+    ref,
+    request.expectedDirtyPaths,
+    supersedesReceipt.status === 0 ? undefined : to,
+  )
   if (!carried.ok) return carried.outcome
   const expectedDirtyPaths = carried.expectedDirtyPaths
   const authoredPaths = request.authoredPaths ?? []
-  // A repair moved the index and tree, so the checkout was synchronized even when the ref itself did not move.
-  const reported = (outcome: RemoteFirstProjectionOutcome): RemoteFirstProjectionOutcome => {
-    if (!outcome.ok || carried.repairedIndexFrom === undefined) return outcome
-    if (outcome.kind !== "synchronized" && outcome.kind !== "already-current") return outcome
-    return { ...outcome, kind: "synchronized", repairedIndexFrom: carried.repairedIndexFrom }
-  }
   if (localTip === to) {
     // The ref already holds the landing; already-current is verified against the expected dirt and the index.
-    return reported(
-      synchronizeCheckoutToCommit({
-        repoRoot,
-        from: to,
-        to,
-        ref,
-        expectedDirtyPaths,
-        authoredPaths,
-        recovery: request.recovery,
-      }),
-    )
+    return synchronizeCheckoutToCommit({
+      repoRoot,
+      from: to,
+      to,
+      ref,
+      expectedDirtyPaths,
+      authoredPaths,
+      recovery: request.recovery,
+    })
   }
 
   const ancestry = git(repoRoot, readonlyArgs(["merge-base", "--is-ancestor", localTip, to]))
@@ -2416,24 +2099,16 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
       // own refusal, naming the local-only commits, prescribing nothing.
       const published = git(repoRoot, readonlyArgs(["merge-base", "--is-ancestor", localTip, sourceOid]))
       if (published.status === 0) {
-        // The published tip supersedes this receipt, but the checkout may not
-        // reflect it: a projection that lost the ref CAS mid-call left the
-        // index at the earlier probed landing. Re-run the idempotent two-way
-        // merge from the receipt to the tip — a checkout already at the tip
-        // passes through unchanged, a stale one is repaired, and the dirt is
-        // verified either way. Claiming already-current here without merging
-        // is the false report the moved-ref witness pins.
-        return reported(
-          synchronizeCheckoutToCommit({
-            repoRoot,
-            from: request.recovery === true ? localTip : to,
-            to: localTip,
-            ref,
-            expectedDirtyPaths,
-            authoredPaths,
-            recovery: request.recovery,
-          }),
-        )
+        // The published tip supersedes this receipt: project from the actual local tip, never the older receipt.
+        return synchronizeCheckoutToCommit({
+          repoRoot,
+          from: localTip,
+          to: localTip,
+          ref,
+          expectedDirtyPaths,
+          authoredPaths,
+          recovery: request.recovery,
+        })
       }
       if (published.status !== 1) {
         return {
@@ -2664,11 +2339,8 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
     }
   }
   request.afterRefAdvance?.()
-  // The ref holds `to` from here on. Every path staged below was proven to hold the landing's own entry, so a failure
-  // leaves the index at the old tree plus entries of `to` itself: behind the ref, never staged over the old tip. That
-  // index is no commit's tree when the landing spans more than the authored commit; the next projection's carry
-  // adopts it through authoredStageAncestor (hh #43302), not the ancestor-tree walk. So nothing here is undone.
-  const behind = `The ref already holds ${to}; the checkout was not brought forward to it, and the next projection carries it forward.`
+  // A failure here leaves the index behind the ref; the next projection refuses it and names the staged paths.
+  const behind = `The ref already holds ${to}; the checkout was not brought forward to it. The next projection refuses and names the staged difference; a person resolves it.`
   const authored = stageAuthoredPaths(
     repoRoot,
     ref,
@@ -2699,7 +2371,7 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
   }
   const verified = synchronizeCheckoutToCommit({
     repoRoot,
-    from: request.recovery === true ? to : localTip,
+    from: localTip,
     to,
     ref,
     expectedDirtyPaths: authored.expectedDirtyPaths,
@@ -2716,8 +2388,7 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
     }
     return outcome
   }
-  // The verification delegate receives from=to in recovery, but the whole operation entered at localTip.
-  // Its failure must not imply that the earlier successful transition and ref advance did not happen.
+  // A failed verification delegate does not imply the earlier transition and ref advance did not happen.
   if (request.recovery === true && !verified.ok) {
     return {
       ...verified,
@@ -2732,13 +2403,7 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
         ),
     }
   }
-  return restoredOutcome(
-    reported(
-      request.recovery === true && verified.ok && verified.kind === "already-current"
-        ? { ...verified, kind: "synchronized" }
-        : verified,
-    ),
-  )
+  return restoredOutcome(verified)
 }
 
 export interface ProjectCheckoutRequest {
