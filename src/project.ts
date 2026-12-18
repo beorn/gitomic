@@ -835,6 +835,40 @@ function stagedPathsAgainst(
   return { ok: true, paths: nulPaths(staged.stdout) }
 }
 
+const LANDED_STAGED_PATHS_MAX = 1000
+
+function stagedPathsAlreadyLanded(
+  repoRoot: string,
+  tip: string,
+  to: string | undefined,
+  baseEnv?: NodeJS.ProcessEnv,
+):
+  | { readonly kind: "landed" }
+  | { readonly kind: "not-landed" }
+  | { readonly kind: "unreadable"; readonly detail: string } {
+  if (to === undefined || to === tip) return { kind: "not-landed" }
+  const forward = git(repoRoot, readonlyArgs(["merge-base", "--is-ancestor", tip, to]), undefined, baseEnv)
+  if (forward.status === 1) return { kind: "not-landed" }
+  if (forward.status !== 0) {
+    return {
+      kind: "unreadable",
+      detail: `whether ${to} descends from ${tip} could not be read (${gitDetail(forward)})`,
+    }
+  }
+  const staged = stagedPathsAgainst(repoRoot, tip, baseEnv)
+  if (!staged.ok) return { kind: "unreadable", detail: staged.detail }
+  if (staged.paths.length === 0 || staged.paths.length > LANDED_STAGED_PATHS_MAX) return { kind: "not-landed" }
+  const atTarget = git(
+    repoRoot,
+    readonlyArgs(["diff-index", "--cached", "--quiet", to, "--", ...staged.paths.map((path) => `:(literal)${path}`)]),
+    undefined,
+    baseEnv,
+  )
+  if (atTarget.status === 0) return { kind: "landed" }
+  if (atTarget.status === 1) return { kind: "not-landed" }
+  return { kind: "unreadable", detail: `the staged paths could not be compared with ${to} (${gitDetail(atTarget)})` }
+}
+
 /** Trust the index only when it holds the tree of the commit it is compared with. */
 function carryIndexTo(
   repoRoot: string,
@@ -884,6 +918,11 @@ function carryIndexTo(
   }
   const staged = stagedPathsAgainst(repoRoot, tip, baseEnv)
   if (!staged.ok) return refuse(`${ref} in the checkout ${repoRoot}: ${staged.detail}. Nothing was changed.`)
+  const landed = stagedPathsAlreadyLanded(repoRoot, tip, alreadyAt, baseEnv)
+  if (landed.kind === "landed") return { ok: true, expectedDirtyPaths: expected, indexBase: tip }
+  if (landed.kind === "unreadable") {
+    return refuse(`${ref} in the checkout ${repoRoot}: ${landed.detail}. Nothing was changed.`)
+  }
   const target = alreadyAt ?? tip
   const compared =
     alreadyAt === undefined || alreadyAt === tip

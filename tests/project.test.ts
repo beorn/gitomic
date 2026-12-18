@@ -1866,24 +1866,21 @@ describe("gitomic project and checkout synchronization", () => {
         return { ...original, local, tip }
       }
 
-      test("an index holding the local tip plus one path at the target's content refuses and is kept", async () => {
+      test("an index holding the local tip plus one path at the target's content projects to the target", async () => {
         const { checkout, local, tip } = fixture()
         writeFileSync(join(checkout, "tracked.md"), "# landed tick\n")
         git(checkout, "add", "tracked.md")
-        // No commit's tree: the bystander landing is absent from the index.
         expect(git(checkout, "write-tree")).not.toBe(git(checkout, "rev-parse", `${tip}^{tree}`))
         expect(git(checkout, "rev-parse", "HEAD")).toBe(local)
-        const indexBefore = git(checkout, "write-tree")
 
         const result = await runCli(["project", checkout])
-        expect(result.code, result.stderr).toBe(4)
-        expect(result.stderr).toContain("kind=dirt-unverifiable")
-        expect(result.stderr).toContain("tracked.md")
-        expect(result.stdout).not.toContain("already-current")
-        expect(git(checkout, "rev-parse", "HEAD")).toBe(local)
-        expect(git(checkout, "write-tree")).toBe(indexBefore)
+        expect(result.stderr).toBe("")
+        expect(result.code).toBe(0)
+        expect(git(checkout, "rev-parse", "HEAD")).toBe(tip)
+        expect(git(checkout, "write-tree")).toBe(git(checkout, "rev-parse", `${tip}^{tree}`))
         expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# landed tick\n")
-        expect(readFileSync(join(checkout, "bystander.md"), "utf8")).toBe("# bystander\n")
+        expect(readFileSync(join(checkout, "bystander.md"), "utf8")).toBe("# bystander moved\n")
+        expect(git(checkout, "status", "--porcelain")).toBe("")
         expect(tip).not.toBe(local)
       })
 
