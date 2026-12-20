@@ -5,7 +5,7 @@
  * @reach fs-walk <fixture-only: checkout directory reads use temporary repositories>
  */
 
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import {
   chmodSync,
   existsSync,
@@ -1150,8 +1150,9 @@ describe("gitomic project and checkout synchronization", () => {
       expect(later).toMatchObject({ ok: true, kind: "synchronized", dirtyPaths: ["note.md"] })
       // The bytes are already the landing's: only the proof waits.
       expect(readFileSync(join(deferred.repo, "a.md"), "utf8")).toBe("two\n")
-      if (!later.ok || later.kind !== "synchronized" || later.deferredDirtCheck === undefined)
+      if (!later.ok || later.kind !== "synchronized" || later.deferredDirtCheck === undefined) {
         throw new Error("no deferred check returned")
+      }
       vi.mocked(spawnSync).mockClear()
       expect(verifyCheckoutDirt(later.deferredDirtCheck)).toEqual({
         ok: true,
@@ -1171,8 +1172,9 @@ describe("gitomic project and checkout synchronization", () => {
         expectedDirtyPaths: ["note.md"],
         deferDirtCheck: true,
       })
-      if (!later.ok || later.kind !== "synchronized" || later.deferredDirtCheck === undefined)
+      if (!later.ok || later.kind !== "synchronized" || later.deferredDirtCheck === undefined) {
         throw new Error("no deferred check returned")
+      }
       // The person saves another file between the answer and the check.
       writeFileSync(join(repo, "a.md"), "theirs\n")
       const checked = verifyCheckoutDirt(later.deferredDirtCheck)
@@ -3017,6 +3019,37 @@ describe("gitomic project and checkout synchronization", () => {
       expect(git(checkout, "diff", "--cached", "--name-only", "HEAD")).toBe("")
       expect(realIndexWrites(checkout).slice(writesBefore), "no merge into the real index and no restore").toEqual([])
     })
+
+    test.each([false, true])(
+      "a 100 ms index lock after ref advance clears under checkout custody (authored %s)",
+      async (authored) => {
+        const { checkout, landAtOrigin } = remoteFixture()
+        const landed = landAtOrigin("tracked.md", "# landed\n")
+        const lock = join(checkout, ".git", "index.lock")
+        if (authored) writeFileSync(join(checkout, "tracked.md"), "# landed\n")
+        const paths = authored ? ["tracked.md"] : []
+        const outcome = await projectRemoteFirstFastForward({
+          repoRoot: checkout,
+          to: landed,
+          remote: "origin",
+          ref: "refs/heads/main",
+          expectedDirtyPaths: paths,
+          authoredPaths: paths,
+          afterRefAdvance() {
+            writeFileSync(lock, "", { flag: "wx" })
+            spawn(process.execPath, [
+              "-e",
+              "setTimeout(() => require('node:fs').unlinkSync(process.argv[1]), 100)",
+              lock,
+            ])
+          },
+        })
+        expect(outcome.ok, "error" in outcome ? outcome.error : "").toBe(true)
+        expect(git(checkout, "rev-parse", "HEAD")).toBe(landed)
+        expect(git(checkout, "diff", "--cached", "--name-only", landed)).toBe("")
+        expect(readFileSync(join(checkout, "tracked.md"), "utf8")).toBe("# landed\n")
+      },
+    )
 
     test("a real-index merge that fails after the ref moved leaves the checkout behind, and the next projection refuses it by name (@cto test 3)", async () => {
       const { checkout, landAtOrigin } = remoteFixture()

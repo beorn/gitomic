@@ -1328,8 +1328,11 @@ function stageAuthoredPaths(
   expectedDirtyPaths: readonly string[],
   baseEnv?: NodeJS.ProcessEnv,
   normalized?: NormalizedIndexProof,
+  afterRefAdvance = false,
 ): AuthoredStage {
   if (authoredPaths.length === 0) return { ok: true, expectedDirtyPaths: [...expectedDirtyPaths] }
+  const writeIndex = (root: string, args: string[]) =>
+    afterRefAdvance ? gitRetryingIndexLock(root, args, baseEnv) : git(root, args, undefined, baseEnv)
   const mismatch = (
     path: string,
     checkoutOid: string | null,
@@ -1481,7 +1484,7 @@ function stageAuthoredPaths(
       { site: "stageAuthoredPaths", command: "update-index --force-remove", ref, from, to, paths: dropped },
       baseEnv,
     )
-    const removal = git(topLevel, ["update-index", "--force-remove", "--", ...dropped], undefined, baseEnv)
+    const removal = writeIndex(topLevel, ["update-index", "--force-remove", "--", ...dropped])
     if (removal.status !== 0) {
       return normalized === undefined
         ? unreadable("dropping the authored directory paths", removal)
@@ -1500,7 +1503,7 @@ function stageAuthoredPaths(
     },
     baseEnv,
   )
-  const staged = git(topLevel, ["update-index", "--add", "--remove", "--", ...absent, ...present], undefined, baseEnv)
+  const staged = writeIndex(topLevel, ["update-index", "--add", "--remove", "--", ...absent, ...present])
   if (staged.status !== 0) {
     return normalized === undefined
       ? unreadable("staging the authored paths", staged)
@@ -2389,13 +2392,14 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
     remainingDirtyPaths,
     undefined,
     carried.normalized,
+    true,
   )
   if (!authored.ok) return { ...authored.outcome, error: `${authored.outcome.error} ${behind}` }
   request.afterAuthoredStage?.()
   const normalized = authored.normalized ?? carried.normalized
   const base = authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? localTip
   journalIndex(repoRoot, { site: "projectFetchedCommit", command: "read-tree -m -u", ref, from: base, to })
-  const merged = git(repoRoot, ["read-tree", "-m", "-u", base, to])
+  const merged = gitRetryingIndexLock(repoRoot, ["read-tree", "-m", "-u", base, to])
   if (merged.status !== 0) return classifyReadTreeFailure(merged, expected, readTreeTexts(behind))
   if (normalized !== undefined) {
     try {
