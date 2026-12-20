@@ -1837,12 +1837,11 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
     },
     baseEnv,
   )
-  const merged = git(
-    repoRoot,
-    ["read-tree", "-m", "-u", authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? from, to],
-    undefined,
-    baseEnv,
-  )
+  const mergeArgs = ["read-tree", "-m", "-u", authored.mergeBase ?? carried.indexBase ?? normalized?.tree ?? from, to]
+  const merged =
+    request.recovery === true
+      ? gitRetryingIndexLock(repoRoot, mergeArgs, baseEnv)
+      : git(repoRoot, mergeArgs, undefined, baseEnv)
   if (merged.status !== 0) {
     const unstaged = unstageAuthoredPaths(repoRoot, from, stagedPaths, baseEnv, normalized, to)
     const failed = classifyReadTreeFailure(merged, expected, {
