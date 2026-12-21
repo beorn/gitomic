@@ -2581,6 +2581,27 @@ describe("gitomic project and checkout synchronization", () => {
       return { checkout, before, landed, gitDir, lockFile }
     }
 
+    test("a lock during verification cannot prove the checkout stayed behind", async () => {
+      const { checkout: repoRoot, landAtOrigin } = remoteFixture()
+      const from = git(repoRoot, "rev-parse", "HEAD")
+      const to = landAtOrigin("tracked.md", "# landed\n")
+      expect((await projectCheckout({ repoRoot })).ok).toBe(true)
+      writeFileSync(join(repoRoot, ".git/index.lock"), "busy")
+      const outcome = synchronizeCheckoutToCommit({
+        repoRoot,
+        from,
+        to,
+        ref: "refs/heads/main",
+        expectedDirtyPaths: [],
+      })
+      expect(outcome).toMatchObject({
+        kind: "index-locked",
+        error: expect.stringContaining("checkout state is unverified"),
+      })
+      expect(git(repoRoot, "diff-index", "--cached", "--name-only", to)).toBe("")
+      expect(readFileSync(join(repoRoot, "tracked.md"), "utf8")).toBe("# landed\n")
+    })
+
     test("a landing projected while another git holds index.lock is index-locked, naming the lock", async () => {
       const { checkout, before, landed, lockFile } = lockedLanding()
       try {

@@ -1852,10 +1852,9 @@ export function synchronizeCheckoutToCommit(request: CheckoutSyncRequest): Check
         `and the commit are intact, and the index and working tree still hold their pre-advance state; until ` +
         "the checkout is reconciled, every write here refuses, naming the whole inverse delta as dirt.",
       locked: ({ lockPath, lockAge, detail }) =>
-        `${ref} in the checkout ${repoRoot} advanced ${from} -> ${to}, but the checkout could not be brought ` +
-        `forward: another git process holds ${lockPath} (${lockAge}; ${detail}). No dirt was weighed. The commit ` +
-        "is intact, and the index and working tree still hold their pre-advance state; until the checkout is " +
-        "reconciled once the lock is released, every write here refuses, naming the whole inverse delta as dirt.",
+        `Could not verify ${ref} in ${repoRoot} (${from} -> ${to}) because another git process holds ` +
+        `${lockPath} (${lockAge}, ${detail}). The commit is intact. The checkout state is unverified. ` +
+        "Check the index and working tree once the lock is released.",
     })
     return unstaged === undefined ? failed : undoFailed(ref, from, stagedPaths, unstaged, failed)
   }
