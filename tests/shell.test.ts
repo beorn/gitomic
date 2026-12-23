@@ -500,6 +500,32 @@ describe("shell backend failure boundaries", { concurrent: false }, () => {
     }
   })
 
+  /** @failure Every backend asks Git its version again (hh 47867), or a cut-off or refused check counts as passed. */
+  test("one passed version check serves every backend that finds the same Git", async () => {
+    const [wrapper, other] = [await createGitWrapper(), await createGitWrapper()]
+    const headFrom = (bin: string, version: string, options: Parameters<typeof createShellBackend>[0] = {}) =>
+      createShellBackend({
+        ...options,
+        baseEnv: {
+          ...process.env,
+          GITOMIC_FAKE_GITDIR: "/tmp/gitomic-fake.git",
+          GITOMIC_FAKE_GIT_VERSION: version,
+          GITOMIC_FAKE_HEAD: "1".repeat(40),
+          PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
+        },
+      }).head("ignored", "refs/heads/main")
+    try {
+      await expect(headFrom(wrapper.bin, "2.39.0", { absoluteDeadlineMs: 1 }), "cut off").rejects.toThrow()
+      await expect(headFrom(wrapper.bin, "2.35.9"), "asked again").rejects.toThrow("Git 2.36 or newer")
+      await headFrom(wrapper.bin, "2.36.0")
+      await headFrom(wrapper.bin, "2.35.9")
+      await expect(headFrom(other.bin, "2.35.9"), "another Git").rejects.toThrow("Git 2.36 or newer")
+    } finally {
+      await wrapper.cleanup()
+      await other.cleanup()
+    }
+  })
+
   test("accepts the standard Git for Windows version suffix", async () => {
     const wrapper = await createGitWrapper()
     const expected = "1".repeat(40)

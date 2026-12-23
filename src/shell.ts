@@ -1781,8 +1781,14 @@ export function createGitDirResolver(baseEnv?: NodeJS.ProcessEnv): (repo: string
   }
 }
 
-async function requireSupportedGit(baseEnv?: NodeJS.ProcessEnv): Promise<void> {
+/** Each Git that passed the version check, with the PATH that finds it: one check serves every backend of a process. */
+const supportedGits = new Set<string>()
+
+async function requireSupportedGit(baseEnv: NodeJS.ProcessEnv = process.env): Promise<void> {
   const executable = selectedGit()
+  const path = Object.entries(baseEnv).find(([name]) => name.toUpperCase() === "PATH")?.[1]
+  const selected = JSON.stringify([executable, path])
+  if (supportedGits.has(selected)) return
   let result: GitResult
   try {
     result = await run(executable, ["--version"], { baseEnv })
@@ -1800,6 +1806,7 @@ async function requireSupportedGit(baseEnv?: NodeJS.ProcessEnv): Promise<void> {
       `Git 2.36 or newer is required for durable object and ref writes; ${JSON.stringify(executable)} reported ${JSON.stringify(found)}. Upgrade Git, then open the store again.`,
     )
   }
+  supportedGits.add(selected)
 }
 
 async function git(repo: string, args: readonly string[], options: GitOptions = {}): Promise<Buffer> {
