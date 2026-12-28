@@ -5,7 +5,7 @@
 import { describe, expect, test } from "vitest"
 
 import { createShellBackend, openReader } from "../src/index.js"
-import { createBareRepo, git } from "./helpers/git.js"
+import { createBareRepo, git, gitWithInput } from "./helpers/git.js"
 
 describe("a refused ref names the repository, a ref it holds, and the form that works (38554)", () => {
   test("a full name the store does not hold is refused with the refs it does hold", async () => {
@@ -36,6 +36,16 @@ describe("a refused ref names the repository, a ref it holds, and the form that 
       await git(repo, "update-ref", tag, initial)
       expect(await (await openReader({ repo, ref: tag })).head()).toBe(initial)
       await expect(openReader({ repo, ref: "release" })).rejects.toThrow('ref "refs/heads/release" does not resolve')
+      const shell = createShellBackend()
+      await git(repo, "update-ref", "refs/tags/release", initial)
+      const blob = await gitWithInput(repo, "one", "hash-object", "-w", "--stdin")
+      const tree = await gitWithInput(repo, `100644 blob ${blob}\tfile\n`, "mktree")
+      const tip = await git(repo, "commit-tree", tree, "-p", initial, "-m", "release")
+      for (const ref of ["release", "HEAD", initial, `${tip}:file`]) {
+        await expect(shell.head(repo, ref)).rejects.toThrow("no exact ref of that name")
+      }
+      await git(repo, "update-ref", "refs/heads/release", tip)
+      expect(await shell.head(repo, "release")).toBe(tip)
     } finally {
       await cleanup()
     }

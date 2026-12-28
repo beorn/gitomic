@@ -1835,7 +1835,7 @@ const REFUSAL_REF_LIMIT = 6
 /** Resolve the exact ref first. The kept object reader accepts revision expressions, so give it only the id. */
 async function head(repo: string, ref: string, baseEnv?: NodeJS.ProcessEnv): Promise<Oid> {
   if (/[\n\0]/.test(ref)) throw await refDoesNotResolve(repo, ref, "a ref name holds no newline or NUL", baseEnv)
-  const oid = await optionalRef(repo, ref, baseEnv)
+  const oid = await optionalRef(repo, ref.startsWith("refs/") ? ref : `refs/heads/${ref}`, baseEnv)
   if (oid === undefined) throw await refDoesNotResolve(repo, ref, "no exact ref of that name", baseEnv)
   const [object] = await catObjects(repo, [oid])
   if (object !== undefined) return object.oid
