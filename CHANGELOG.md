@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.0 — 2026-12-28
+
+### Breaking
+
+- On the shell and ISO backends, `head()` now requires an exact ref and refuses revisions
+  such as `HEAD`, commit IDs and `<commit>:<path>`. Short branch names still work.
+  Only `refs/heads/main` matches `main`, even when a tag has that name.
+
 ## 0.12.0 — 2026-12-28
 
 ### Breaking
