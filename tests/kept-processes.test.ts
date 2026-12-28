@@ -149,25 +149,25 @@ describe("kept Git processes (42107)", () => {
     const fixture = await store()
     const spawned = watchSpawns()
     const runtime = runtimeFor()
-    expect(await runtime.backend.head(fixture.repo, "refs/heads/main")).toBe(fixture.initial)
+    expect((await runtime.backend.readCommit(fixture.repo, fixture.initial)).oid).toBe(fixture.initial)
     const [first] = spawned("cat-file", "--batch")
     expect(first, "the first read starts the kept reader").toBeDefined()
     first!.child.kill("SIGKILL")
     expect(await within(first!.closed, "the killed reader's end")).toEqual({ code: null, signal: "SIGKILL" })
 
-    expect(await runtime.backend.head(fixture.repo, "refs/heads/main")).toBe(fixture.initial)
+    expect((await runtime.backend.readCommit(fixture.repo, fixture.initial)).oid).toBe(fixture.initial)
     expect(spawned("cat-file", "--batch")).toHaveLength(2)
   })
 
   test("a reader that ends inside a request fails it with GitProcessEnded, and the next request starts afresh", async () => {
     const fixture = await store()
     const dir = scratch()
-    // A reader that answers each name with a one-shot `cat-file --batch`, and exits 3 when asked for refs/heads/die.
+    // This reader exits 3 on the zero id and answers other ids with a one-shot `cat-file --batch`.
     const wrapper = writeWrapper(dir, [
       'case " $* " in',
       '*" cat-file --batch "*)',
       "  while IFS= read -r name; do",
-      '    if [ "$name" = refs/heads/die ]; then echo "simulated reader death" >&2; exit 3; fi',
+      `    if [ "$name" = "${ZERO}" ]; then echo "simulated reader death" >&2; exit 3; fi`,
       `    printf '%s\\n' "$name" | '${realGit}' "$@" || exit $?`,
       "  done",
       "  exit 0 ;;",
@@ -176,9 +176,9 @@ describe("kept Git processes (42107)", () => {
     ])
     const spawned = watchSpawns()
     const runtime = runtimeFor({ gitExecutable: wrapper })
-    expect(await runtime.backend.head(fixture.repo, "refs/heads/main")).toBe(fixture.initial)
+    expect((await runtime.backend.readCommit(fixture.repo, fixture.initial)).oid).toBe(fixture.initial)
 
-    const failure = await runtime.backend.head(fixture.repo, "refs/heads/die").then(
+    const failure = await runtime.backend.readCommit(fixture.repo, ZERO).then(
       () => undefined,
       (error: unknown) => error,
     )
@@ -187,21 +187,20 @@ describe("kept Git processes (42107)", () => {
     expect((failure as GitProcessEnded).command).toContain("cat-file")
     expect((failure as GitProcessEnded).stderr).toContain("simulated reader death")
 
-    expect(await runtime.backend.head(fixture.repo, "refs/heads/main")).toBe(fixture.initial)
+    expect((await runtime.backend.readCommit(fixture.repo, fixture.initial)).oid).toBe(fixture.initial)
     expect(spawned("cat-file", "--batch")).toHaveLength(2)
   })
 
   test("a reader stopped by SIGTERM inside a request fails it with GitSignaled, as a one-shot Git stopped by a signal does", async () => {
     const fixture = await store()
     const dir = scratch()
-    // A reader that answers each name with a one-shot `cat-file --batch`, and is stopped by SIGTERM when asked for
-    // refs/heads/stop: what a host's graceful stop does to its Git children. Hosts match GitSignaled to tell that
-    // stop from a failure (km's daemon matches its SIGTERM), so a kept process must fail the same way.
+    // The zero id triggers SIGTERM, as on a host's graceful stop. Hosts such as km's daemon
+    // rely on GitSignaled to distinguish that stop from a failure.
     const wrapper = writeWrapper(dir, [
       'case " $* " in',
       '*" cat-file --batch "*)',
       "  while IFS= read -r name; do",
-      '    if [ "$name" = refs/heads/stop ]; then kill -TERM $$; fi',
+      `    if [ "$name" = "${ZERO}" ]; then kill -TERM $$; fi`,
       `    printf '%s\\n' "$name" | '${realGit}' "$@" || exit $?`,
       "  done",
       "  exit 0 ;;",
@@ -210,9 +209,9 @@ describe("kept Git processes (42107)", () => {
     ])
     const spawned = watchSpawns()
     const runtime = runtimeFor({ gitExecutable: wrapper })
-    expect(await runtime.backend.head(fixture.repo, "refs/heads/main")).toBe(fixture.initial)
+    expect((await runtime.backend.readCommit(fixture.repo, fixture.initial)).oid).toBe(fixture.initial)
 
-    const failure = await runtime.backend.head(fixture.repo, "refs/heads/stop").then(
+    const failure = await runtime.backend.readCommit(fixture.repo, ZERO).then(
       () => undefined,
       (error: unknown) => error,
     )
@@ -220,7 +219,7 @@ describe("kept Git processes (42107)", () => {
     expect(failure).toMatchObject({ signal: "SIGTERM" })
     expect((failure as GitSignaled).command).toContain("cat-file")
 
-    expect(await runtime.backend.head(fixture.repo, "refs/heads/main")).toBe(fixture.initial)
+    expect((await runtime.backend.readCommit(fixture.repo, fixture.initial)).oid).toBe(fixture.initial)
     expect(spawned("cat-file", "--batch")).toHaveLength(2)
   })
 
@@ -258,11 +257,11 @@ describe("kept Git processes (42107)", () => {
     const fixture = await store()
     const spawned = watchSpawns()
     const runtime = runtimeFor({ keptIdleMs: 200 })
-    await runtime.backend.head(fixture.repo, "refs/heads/main")
+    await runtime.backend.readCommit(fixture.repo, fixture.initial)
     const [first] = spawned("cat-file", "--batch")
     expect(await within(first!.closed, "the idle reader's close")).toEqual({ code: 0, signal: null })
 
-    await runtime.backend.head(fixture.repo, "refs/heads/main")
+    await runtime.backend.readCommit(fixture.repo, fixture.initial)
     expect(spawned("cat-file", "--batch")).toHaveLength(2)
   })
 
@@ -305,7 +304,7 @@ describe("kept Git processes (42107)", () => {
     const spawned = watchSpawns()
     const runtime = runtimeFor()
     // KEPT_REQUESTS_PER_PROCESS in src/shell.ts: the 4,097th request is the first on a fresh process.
-    for (let request = 0; request < 4_097; request += 1) await runtime.backend.head(fixture.repo, "refs/heads/main")
+    for (let request = 0; request < 4_097; request += 1) await runtime.backend.readCommit(fixture.repo, fixture.initial)
     const readers = spawned("cat-file", "--batch")
     expect(readers).toHaveLength(2)
     expect(await within(readers[0]!.closed, "the retired reader's end")).toEqual({ code: 0, signal: null })
@@ -346,13 +345,13 @@ describe("kept Git processes (42107)", () => {
     const spawned = watchSpawns()
     const shared = runtimeFor()
     for (let made = 0; made < 20; made += 1) {
-      expect(await createShellBackend().head(fixture.repo, "refs/heads/main")).toBe(fixture.initial)
+      expect((await createShellBackend().readCommit(fixture.repo, fixture.initial)).oid).toBe(fixture.initial)
     }
-    expect(await shared.backend.head(fixture.repo, "refs/heads/main")).toBe(fixture.initial)
+    expect((await shared.backend.readCommit(fixture.repo, fixture.initial)).oid).toBe(fixture.initial)
     expect(spawned("cat-file", "--batch"), "twenty-one backends, one kept reader").toHaveLength(1)
 
     const other = runtimeFor({ keptIdleMs: 60_000 })
-    expect(await other.backend.head(fixture.repo, "refs/heads/main")).toBe(fixture.initial)
+    expect((await other.backend.readCommit(fixture.repo, fixture.initial)).oid).toBe(fixture.initial)
     expect(spawned("cat-file", "--batch"), "another idle close is another set").toHaveLength(2)
   })
 
@@ -392,8 +391,7 @@ describe("kept Git processes (42107)", () => {
 
   test("a ref name Git refuses fails only its own caller, never a lookup asked beside it", async () => {
     const fixture = await store()
-    // A reader that answers like Git one name at a time, so a request of many names keeps it busy, and that ends as
-    // Git ends when a name makes Git exit (`main@{upstream}` in a store with no upstream exits 128).
+    // Answer one object at a time so the first request keeps the reader busy.
     const wrapper = writeWrapper(scratch(), [
       'case " $* " in',
       '*" cat-file --batch "*)',
@@ -409,7 +407,7 @@ describe("kept Git processes (42107)", () => {
       for (let n = 0; n < 40; n += 1) map.set(`seed/n${n}.md`, `${n}\n`)
     }, "seed 40 files")
     const oids = [...(await runtime.backend.readTree(fixture.repo, seeded.oid)).values()].map(({ oid }) => oid)
-    // The first request keeps the reader busy; the two asked while it is would share the next one if they could.
+    // A refused ref must leave the reader available for the concurrent object lookups.
     const [busy, refused, exact] = await Promise.allSettled([
       runtime.backend.readBlobs(fixture.repo, oids),
       runtime.backend.head(fixture.repo, "main@{upstream}"),
@@ -452,10 +450,10 @@ describe("kept Git processes (42107)", () => {
       return kill(pid, signal)
     }) as typeof process.kill)
     try {
-      const head = await inKeptSession(() =>
-        createShellBackend({ gitExecutable: wrapper }).head(fixture.repo, "refs/heads/main"),
+      const commit = await inKeptSession(() =>
+        createShellBackend({ gitExecutable: wrapper }).readCommit(fixture.repo, fixture.initial),
       )
-      expect(head, "the session answers with the call's own value").toBe(fixture.initial)
+      expect(commit.oid, "the session answers with the call's own value").toBe(fixture.initial)
       expect(warnings.join("\n")).toMatch(/could not stop a kept Git process: kill EPERM \(simulated\)/)
       expect(spawned("cat-file", "--batch")[0]?.child.exitCode, "the reader outlived its close").toBeNull()
     } finally {

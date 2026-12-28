@@ -46,6 +46,18 @@ async function publishEverywhere(
 }
 
 describe("iso backend", () => {
+  test("only a branch satisfies a bare branch name", async () => {
+    const { repo, initial, cleanup } = await createBareRepo()
+    try {
+      await git(repo, "update-ref", "refs/tags/refs/heads/release", initial)
+      await expect(openReader({ repo, ref: "release", backend: createIsoBackend() })).rejects.toThrow(
+        'ref "refs/heads/release" does not resolve',
+      )
+    } finally {
+      await cleanup()
+    }
+  })
+
   test("prunes all emptied ancestors and permits replacing a deleted directory with a file in every backend", async () => {
     const shellFixture = await createBareRepo()
     const isoFixture = await createBareRepo()

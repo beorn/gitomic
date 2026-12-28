@@ -451,8 +451,11 @@ export function createShellRuntime(options: ShellBackendOptions = {}): {
         false,
         options?.listed,
       ),
-    fetchedTip: async (repo, ref, remote) =>
-      (await heldTips(await resolveGitDir(repo), [ref], remote, baseEnv)).get(ref),
+    fetchedTip: async (repo, ref, remote) => {
+      const gitdir = await resolveGitDir(repo)
+      const oid = await optionalRef(gitdir, fetchedLocal(remote, ref), baseEnv)
+      return oid === undefined ? undefined : (await heldTips(gitdir, [{ ref, oid }], baseEnv)).get(ref)
+    },
   }
   // Each backend owns its executable even when two backends run concurrently.
   // Keeping the selection in the async call chain lets the Git plumbing below
@@ -494,13 +497,8 @@ export function createShellRuntime(options: ShellBackendOptions = {}): {
 
 async function optionalRef(repo: string, ref: string, baseEnv?: NodeJS.ProcessEnv): Promise<Oid | undefined> {
   // A name's own value. Whether its objects are held ("fetch or not") is heldTips' question, never this one.
-  const result = await run(selectedGit(), gitArgs(repo, ["rev-parse", "--verify", "--quiet", ref]), { baseEnv })
-  if (result.code === 1 && result.stdout.length === 0) return undefined
-  if (result.code !== 0) {
-    const detail = result.stderr.toString("utf8").trim()
-    throw new Error(`cannot inspect ref ${ref}${detail ? `: ${detail}` : ""}`)
-  }
-  return validateOid(text(result.stdout), `ref ${ref} points to an invalid Git object id`)
+  if (!ref.startsWith("refs/")) return undefined
+  return (await listRefs(repo, new Set([ref]), undefined, DEFAULT_REMOTE_TIMEOUT_MS, baseEnv)).get(ref)
 }
 
 /**
@@ -1834,12 +1832,14 @@ function text(buffer: Buffer): string {
 /** How many of the store's branch, tag and remote refs a refused lookup names; the list is evidence, not the ref space. */
 const REFUSAL_REF_LIMIT = 6
 
-/** The object `ref` names, read on the kept `cat-file` (42107) with Git's own ref resolution. */
+/** Resolve the exact ref first. The kept object reader accepts revision expressions, so give it only the id. */
 async function head(repo: string, ref: string, baseEnv?: NodeJS.ProcessEnv): Promise<Oid> {
   if (/[\n\0]/.test(ref)) throw await refDoesNotResolve(repo, ref, "a ref name holds no newline or NUL", baseEnv)
-  const [object] = await catObjects(repo, [ref])
+  const oid = await optionalRef(repo, ref, baseEnv)
+  if (oid === undefined) throw await refDoesNotResolve(repo, ref, "no exact ref of that name", baseEnv)
+  const [object] = await catObjects(repo, [oid])
   if (object !== undefined) return object.oid
-  throw await refDoesNotResolve(repo, ref, `git cat-file --batch answered ${JSON.stringify(ref)} missing`, baseEnv)
+  throw await refDoesNotResolve(repo, ref, `git cat-file --batch answered ${oid} missing`, baseEnv)
 }
 
 /**
@@ -3994,17 +3994,16 @@ function fetchedLocal(remote: string, ref: string): string {
  */
 async function heldTips(
   repo: string,
-  refs: readonly string[],
-  remote: string,
+  refs: readonly { ref: string; oid: Oid }[],
   baseEnv?: NodeJS.ProcessEnv,
 ): Promise<ReadonlyMap<string, Oid | undefined>> {
   const answers = await batchCheck(
     repo,
-    refs.map((ref) => `${fetchedLocal(remote, ref)}^{commit}`),
+    refs.map(({ oid }) => `${oid}^{commit}`),
     { run: selectedGitRunner(baseEnv) },
   )
   return new Map(
-    refs.map((ref, index) => {
+    refs.map(({ ref }, index) => {
       const answer = answers[index]
       if (answer === undefined) throw new Error(`git cat-file --batch-check gave no answer for held ref ${ref}`)
       return [ref, "missing" in answer ? undefined : answer.oid] as const
@@ -4086,12 +4085,7 @@ async function fetchOptionalNamedRefs(
     if (present.length === 0) return tips
     const privateTips = await listRefs(repo, fetchedNamespace(remote), undefined, timeoutMs, baseEnv)
     const candidates = present.filter(({ ref, oid }) => privateTips.get(fetchedLocal(remote, ref)) === oid)
-    const held = await heldTips(
-      repo,
-      candidates.map(({ ref }) => ref),
-      remote,
-      baseEnv,
-    )
+    const held = await heldTips(repo, candidates, baseEnv)
     const skipped: { ref: string; oid: Oid }[] = []
     const wanted = present.filter(({ ref, oid }) => {
       if (held.get(ref) !== oid) return true

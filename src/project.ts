@@ -75,6 +75,10 @@ function readonlyArgs(args: readonly string[]): string[] {
   return args.includes(NO_OPTIONAL_LOCKS) ? [...args] : [NO_OPTIONAL_LOCKS, ...args]
 }
 
+function readRef(repoRoot: string, ref: string, baseEnv?: NodeJS.ProcessEnv): GitOutcome {
+  return git(repoRoot, readonlyArgs(["show-ref", "--verify", "--hash", "--", ref]), undefined, baseEnv)
+}
+
 export interface CheckoutSyncRequest {
   /** The explicit on-demand pass over a dead writer's leftovers, with the same admission as an ordinary projection. */
   readonly recovery?: true | undefined
@@ -432,7 +436,7 @@ async function fetchTip(
     ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remote, `+${source}:${scratch}`],
     timeoutMs,
   )
-  const tip = git(repoRoot, readonlyArgs(["rev-parse", "--verify", "--quiet", `${scratch}^{commit}`]))
+  const tip = readRef(repoRoot, scratch)
   // Released on every path: a fetch stopped at its limit after git wrote the ref would otherwise leave it behind.
   const unreleased = tip.status === 0 ? releaseScratch(repoRoot, scratch) : undefined
   const leak = unreleased === undefined ? "" : `; the scratch ref ${scratch} could not be released (${unreleased})`
@@ -441,7 +445,9 @@ async function fetchTip(
     return { ok: false, detail: `the fetched tip is unreadable (${gitDetail(tip)})${leak}` }
   }
   if (unreleased !== undefined) return { ok: false, detail: `fetched ${tip.stdout}${leak}` }
-  return { ok: true, oid: tip.stdout }
+  const commit = git(repoRoot, readonlyArgs(["rev-parse", "--verify", `${tip.stdout}^{commit}`]))
+  if (commit.status !== 0) return { ok: false, detail: `the fetched tip is unreadable (${gitDetail(commit)})` }
+  return { ok: true, oid: commit.stdout }
 }
 
 /** Delete a scratch ref; the failure's detail, or undefined once it is gone. */
@@ -462,11 +468,12 @@ function nulPaths(output: string): string[] {
  * same things the guards that refuse on dirt see.
  */
 function worktreeSourcePaths(repoRoot: string, baseEnv?: NodeJS.ProcessEnv, includeCached = false) {
-  const head = git(repoRoot, readonlyArgs(["rev-parse", "--verify", "--quiet", "HEAD"]), undefined, baseEnv)
+  const head = readRef(repoRoot, "HEAD", baseEnv)
   let cached: string[] = []
   if (head.status !== 0) {
     const branch = git(repoRoot, readonlyArgs(["symbolic-ref", "--quiet", "HEAD"]), undefined, baseEnv)
-    if (head.status !== 1 || branch.status !== 0) {
+    // A missing name is fatal to show-ref --hash. Only an absent symbolic target proves an unborn branch.
+    if (branch.status !== 0) {
       throw new Error(`read worktree HEAD failed: ${gitDetail(head)}; ${gitDetail(branch)}`)
     }
     const tip = git(
@@ -749,7 +756,7 @@ function recoveryRefusalFacts(
     recordedHead,
     baseline,
     target,
-    observedHead: read("HEAD", ["rev-parse", "--verify", "HEAD"]),
+    observedHead: read("HEAD", ["show-ref", "--verify", "--hash", "HEAD"]),
     refs: read("full refs", ["for-each-ref", "--format=%(refname) %(objectname)"]),
     indexLock,
     rawMismatches,
@@ -2081,7 +2088,7 @@ function projectFetchedCommit(request: RemoteFirstProjectionRequest, sourceOid: 
     }
   }
 
-  const localTipRead = git(repoRoot, readonlyArgs(["rev-parse", "--verify", ref]))
+  const localTipRead = readRef(repoRoot, ref)
   if (localTipRead.status !== 0) {
     return {
       ok: false,
@@ -2539,7 +2546,7 @@ export async function projectCheckout(request: ProjectCheckoutRequest): Promise<
   }
   const to = fetched.oid
 
-  const localTipRead = git(repoRoot, readonlyArgs(["rev-parse", "--verify", ref]))
+  const localTipRead = readRef(repoRoot, ref)
   const localTip = localTipRead.status === 0 ? localTipRead.stdout : undefined
 
   const rootRead = readCheckoutRoot(repoRoot)
@@ -2751,7 +2758,7 @@ function preserveDirtyTree(
     const tree = gitWithIndex(repoRoot, index, ["write-tree"])
     if (tree.status !== 0 || tree.stdout === "") throw new Error(`cannot write preservation tree: ${gitDetail(tree)}`)
     const preserveRef = `refs/preserve/state-checkout/${localTip}-${tree.stdout}`
-    const existing = git(repoRoot, readonlyArgs(["rev-parse", "--verify", "--quiet", preserveRef]))
+    const existing = readRef(repoRoot, preserveRef)
     if (existing.status === 0) {
       const existingTree = git(repoRoot, readonlyArgs(["rev-parse", `${existing.stdout}^{tree}`]))
       const parent = git(repoRoot, readonlyArgs(["rev-parse", `${existing.stdout}^`]))
@@ -2980,7 +2987,7 @@ export async function projectCheckoutWithSetAside(
         `local declaration preservation refused (${error instanceof Error ? error.message : String(error)})`,
       )
     }
-    const readback = git(repoRoot, readonlyArgs(["rev-parse", "--verify", saved.preserveRef]))
+    const readback = readRef(repoRoot, saved.preserveRef)
     if (readback.status !== 0 || readback.stdout !== saved.commit) {
       return refused(`${saved.preserveRef} failed exact readback`, saved.preserveRef)
     }
@@ -3040,15 +3047,11 @@ export async function projectCheckoutWithSetAside(
     } catch (error) {
       return refused(`dirty-path preservation refused (${error instanceof Error ? error.message : String(error)})`)
     }
-    const readback = git(repoRoot, readonlyArgs(["rev-parse", "--verify", saved.preserveRef]))
-    const savedTree = git(repoRoot, readonlyArgs(["rev-parse", `${saved.preserveRef}^{tree}`]))
-    const commitTree = git(repoRoot, readonlyArgs(["rev-parse", `${saved.commit}^{tree}`]))
+    const readback = readRef(repoRoot, saved.preserveRef)
     if (
       readback.status !== 0 ||
       readback.stdout !== saved.commit ||
-      savedTree.status !== 0 ||
-      commitTree.status !== 0 ||
-      savedTree.stdout !== commitTree.stdout
+      git(repoRoot, readonlyArgs(["rev-parse", "--verify", `${readback.stdout}^{tree}`])).status !== 0
     ) {
       return refused(`${saved.preserveRef} did not read back as the captured commit and tree`, saved.preserveRef)
     }
@@ -3140,7 +3143,7 @@ export async function projectCheckoutWithSetAside(
     }
   }
   preserveRef ??= `refs/preserve/state-checkout/${localTip}`
-  const prior = git(repoRoot, readonlyArgs(["rev-parse", "--verify", "--quiet", preserveRef]))
+  const prior = readRef(repoRoot, preserveRef)
   if (prior.status === 0 && prior.stdout !== preservedOid) {
     return refused(`preservation ref ${preserveRef} points to ${prior.stdout}`, preserveRef)
   }
@@ -3151,7 +3154,7 @@ export async function projectCheckoutWithSetAside(
     const saved = git(repoRoot, ["update-ref", preserveRef, preservedOid, absent])
     if (saved.status !== 0) return refused(`creating ${preserveRef} failed (${gitDetail(saved)})`, preserveRef)
   }
-  const readback = git(repoRoot, readonlyArgs(["rev-parse", "--verify", preserveRef]))
+  const readback = readRef(repoRoot, preserveRef)
   if (readback.status !== 0 || readback.stdout !== preservedOid) {
     return refused(`preservation ref ${preserveRef} failed exact readback (${gitDetail(readback)})`, preserveRef)
   }

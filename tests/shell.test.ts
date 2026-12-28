@@ -272,7 +272,7 @@ async function createGitWrapper(): Promise<{
       "  process.stdout.write(process.env.GITOMIC_FAKE_BATCH_CHECK)",
       "  process.exit(0)",
       "}",
-      // The kept reader (42107): every name read is answered as an empty commit at GITOMIC_FAKE_HEAD, until EOF.
+      // The kept reader (42107) answers object reads with an empty commit until EOF.
       'if (args.includes("cat-file") && args.includes("--batch")) {',
       '  let pending = ""',
       '  process.stdin.on("data", (chunk) => {',
@@ -363,13 +363,16 @@ async function createGitWrapper(): Promise<{
       "  process.stdout.write(process.env.GITOMIC_FAKE_LOCAL_REFS)",
       "  process.exit(0)",
       "}",
+      'if (args.includes("for-each-ref") && process.env.GITOMIC_FAKE_HEAD !== undefined) {',
+      "  const ref = args.at(-1)",
+      '  if (ref === "refs/heads/main" || ref.startsWith("refs/gitomic/fetch/")) {',
+      "    process.stdout.write(`${process.env.GITOMIC_FAKE_HEAD} ${ref}\\n`)",
+      "  }",
+      "  process.exit(0)",
+      "}",
       // An unset `extensions.refStorage`, as git answers it: no output, exit 1 (the files backend).
       'if (args.includes("config") && args.includes("--get") && args.includes("extensions.refStorage")) {',
       "  process.exit(1)",
-      "}",
-      'if (args.includes("rev-parse")) {',
-      "  process.stdout.write(`${process.env.GITOMIC_FAKE_HEAD}\\n`)",
-      "  process.exit(0)",
       "}",
       "process.stderr.write(`unexpected fake git arguments: ${JSON.stringify(args)}\\n`)",
       "process.exit(2)",
@@ -1158,7 +1161,6 @@ describe("shell backend failure boundaries", { concurrent: false }, () => {
     const baseEnv = {
       PATH: process.env.PATH,
       GITOMIC_FAKE_GITDIR: "/tmp/gitomic-scratch-release.git",
-      GITOMIC_FAKE_LOCAL_REFS: `${"1".repeat(40)} refs/heads/main\n`,
       GITOMIC_FAKE_HEAD: "2".repeat(40),
       GITOMIC_FAKE_FETCH_ERROR: "fatal: the fetch died\n",
       GITOMIC_FAIL_UPDATE_REF: "true",
@@ -1329,7 +1331,7 @@ describe("shell backend failure boundaries", { concurrent: false }, () => {
           baseEnv: {
             PATH: process.env.PATH,
             GITOMIC_FAKE_GITDIR: "/tmp/gitomic-local-deadline.git",
-            GITOMIC_FAKE_LOCAL_REFS: `${expected} refs/heads/main\n`,
+            GITOMIC_FAKE_LOCAL_REFS: `${expected} ${stage === "held" ? fetchedNamespace("origin") : "refs/"}heads/main\n`,
             GITOMIC_FAKE_BATCH_CHECK: `${expected} commit\n`,
             GITOMIC_DELAY_STAGE: stage,
             GITOMIC_DELAY_LOG: wrapper.log,

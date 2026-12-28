@@ -541,7 +541,7 @@ describe("readHistoryEdges", () => {
     }
 
     /**
-     * The kept reader's half of a fake Git (42107): every name it is asked for is answered as an empty commit at
+     * The kept reader's half of a fake Git (42107): every name it is asked for is answered as an empty blob at
      * "a"*40, one answer per line, until stdin ends.
      */
     const KEPT_READER = [
@@ -551,7 +551,7 @@ describe("readHistoryEdges", () => {
       "    pending += chunk",
       '    for (let at = pending.indexOf("\\n"); at >= 0; at = pending.indexOf("\\n")) {',
       "      pending = pending.slice(at + 1)",
-      '      process.stdout.write("a".repeat(40) + " commit 0\\n\\n")',
+      '      process.stdout.write("a".repeat(40) + " blob 0\\n\\n")',
       "    }",
       "  })",
       '  process.stdin.on("end", () => process.exit(0))',
@@ -582,8 +582,9 @@ describe("readHistoryEdges", () => {
               const runtime = createShellRuntime({ gitExecutable: fakeGit, baseEnv, localTimeoutMs: 5_000, lifetime })
               const unbounded = createShellRuntime({ gitExecutable: fakeGit, baseEnv, lifetime })
               try {
-                // A kept process (42107): head reads the ref through the kept cat-file.
-                expect(await runtime.backend.head(fixture.repo, "refs/heads/main")).toBe("a".repeat(40))
+                // A kept process (42107): read the fake's empty blob through cat-file.
+                const blob = "a".repeat(40)
+                expect((await runtime.backend.readBlobs(fixture.repo, [blob])).get(blob)).toBe("")
                 // A bounded command: isAncestor runs merge-base --is-ancestor once, under localTimeoutMs.
                 expect(await runtime.backend.isAncestor(fixture.repo, fixture.initial, fixture.initial)).toBe(true)
                 // The stream: the fake lingers 300 ms past its record so the group is observable while it is live.
@@ -625,7 +626,7 @@ describe("readHistoryEdges", () => {
       },
     )
 
-    // Both routes to a Git process: the kept reader (42107) that serves head, and a one-shot merge-base under run().
+    // Both routes to a Git process: the kept object reader (42107) and a one-shot merge-base under run().
     test.skipIf(process.platform !== "linux").each(["kept", "one-shot"] as const)(
       "inherit, %s: a deadline and an early return stop the direct child only; a sibling in the group survives",
       async (route) => {
@@ -651,7 +652,7 @@ describe("readHistoryEdges", () => {
               // The deadline: SIGTERM is ignored by the fake, so only the SIGKILL escalation ends it.
               const command: Promise<unknown> =
                 route === "kept"
-                  ? runtime.backend.head(fixture.repo, "refs/heads/main")
+                  ? runtime.backend.readCommit(fixture.repo, fixture.initial)
                   : runtime.backend.isAncestor(fixture.repo, fixture.initial, fixture.initial)
               const timedOut: unknown = await command.then(
                 () => undefined,
@@ -773,7 +774,7 @@ describe("readHistoryEdges", () => {
       20_000,
     )
 
-    // Both routes to a Git process: the kept reader (42107) that serves head, and a one-shot merge-base under run().
+    // Both routes to a Git process: the kept object reader (42107) and a one-shot merge-base under run().
     test.skipIf(process.platform !== "linux").each([
       ["standalone", "kept"],
       ["standalone", "one-shot"],
@@ -798,7 +799,7 @@ describe("readHistoryEdges", () => {
             })
             const outcome: Promise<unknown> =
               route === "kept"
-                ? runtime.backend.head(fixture.repo, "refs/heads/main")
+                ? runtime.backend.readCommit(fixture.repo, fixture.initial)
                 : runtime.backend.isAncestor(fixture.repo, fixture.initial, fixture.initial)
             // Judged below; handled here so a failure before that line cannot surface as an unhandled rejection.
             void outcome.catch(() => undefined)

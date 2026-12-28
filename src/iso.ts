@@ -1,6 +1,6 @@
 import * as nodeFs from "node:fs"
 
-import { readBlob, readCommit, readObject, readTree, resolveRef } from "isomorphic-git"
+import { readBlob, readCommit, readObject, readTree } from "isomorphic-git"
 import type { FsClient } from "isomorphic-git"
 
 import {
@@ -55,7 +55,6 @@ export function createIsoBackend(options: { fs?: FsClient } = {}): GitomicBacken
   const shellRuntime = createShellRuntime()
   const shell = shellRuntime.backend
   const resolveCommonGitDir = shellRuntime.resolveGitDir
-  const refStorage = shellRuntime.refStorage
   const resolveGitDir = async (repo: string): Promise<string> => {
     const gitdir = await resolveCommonGitDir(repo)
     if ((await shellRuntime.objectFormat(repo)) !== "sha1") {
@@ -309,8 +308,8 @@ export function createIsoBackend(options: { fs?: FsClient } = {}): GitomicBacken
   return {
     ...shell,
     head: async (repo, ref) => {
-      const gitdir = await resolveGitDir(repo)
-      return (await refStorage(repo)) === "files" ? resolveRef({ fs, gitdir, ref }) : shell.head(repo, ref)
+      await resolveGitDir(repo)
+      return shell.head(repo, ref)
     },
     readTree: listTree,
     readTreeExact,

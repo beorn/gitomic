@@ -4,8 +4,8 @@
 
 import { describe, expect, test } from "vitest"
 
-import { createShellBackend } from "../src/shell.js"
-import { createBareRepo } from "./helpers/git.js"
+import { createShellBackend, openReader } from "../src/index.js"
+import { createBareRepo, git } from "./helpers/git.js"
 
 describe("a refused ref names the repository, a ref it holds, and the form that works (38554)", () => {
   test("a full name the store does not hold is refused with the refs it does hold", async () => {
@@ -23,10 +23,33 @@ describe("a refused ref names the repository, a ref it holds, and the form that 
       expect(message).toContain("refs/heads/main")
       expect(message).toMatch(/<repo>#<ref>/)
       expect(message).toContain("HEAD and a bare commit sha are revisions, not refs")
-      // Git's own answer stays the cause: the kept reader (42107) answers a ref it cannot resolve as missing.
-      expect(message).toContain('Cause: git cat-file --batch answered "refs/heads/absent-branch" missing')
+      expect(message).toContain("Cause: no exact ref of that name")
     } finally {
       await fixture.cleanup()
+    }
+  })
+
+  test("only a branch satisfies a bare branch name", async () => {
+    const { repo, initial, cleanup } = await createBareRepo()
+    try {
+      const tag = "refs/tags/refs/heads/release"
+      await git(repo, "update-ref", tag, initial)
+      expect(await (await openReader({ repo, ref: tag })).head()).toBe(initial)
+      await expect(openReader({ repo, ref: "release" })).rejects.toThrow('ref "refs/heads/release" does not resolve')
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("a description of a commit must itself name an existing branch", async () => {
+    const { repo, initial, cleanup } = await createBareRepo()
+    try {
+      const ref = `other-1-g${initial}`
+      await expect(openReader({ repo, ref })).rejects.toThrow(`ref "refs/heads/${ref}" does not resolve`)
+      await git(repo, "update-ref", `refs/heads/${ref}`, initial)
+      expect(await (await openReader({ repo, ref })).head()).toBe(initial)
+    } finally {
+      await cleanup()
     }
   })
 

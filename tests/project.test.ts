@@ -156,6 +156,24 @@ function remoteFixture(withStateCheckoutPolicy = false): {
 }
 
 describe("gitomic project and checkout synchronization", () => {
+  test("a tag cannot supply the local tip of an unborn checkout branch", async () => {
+    const { checkout } = remoteFixture()
+    const ref = "refs/heads/release"
+    const to = git(checkout, "rev-parse", "HEAD")
+    git(checkout, "update-ref", `refs/tags/${ref}`, to)
+    git(checkout, "symbolic-ref", "HEAD", ref)
+    const result = await projectRemoteFirstFastForward({
+      repoRoot: checkout,
+      ref,
+      sourceRef: "refs/heads/main",
+      remote: "origin",
+      to,
+      expectedDirtyPaths: [],
+    })
+    expect(result).toMatchObject({ ok: false, kind: "ancestry-unverifiable" })
+    expect(git(checkout, "for-each-ref", ref)).toBe("")
+  })
+
   // @failure Retained commits cannot be projected without advancing origin, or a present object outside the fetched history is admitted.
   // @level l1 @consumer retained STATE rail checkout projection @testonly none
   describe("retained sourceRef", () => {

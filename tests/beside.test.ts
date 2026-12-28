@@ -329,7 +329,9 @@ describe("beside: refs that land in the same atomic publish as the transaction",
       expect(listings.length, target.name).toBe(target.name === "mem" ? 0 : 2)
       const diagnosis = spawn.mock.calls.filter((call) => {
         const args = call[1] as string[]
-        return call[0] === "git" && args.includes("for-each-ref") && args.includes(MAIN)
+        return (
+          call[0] === "git" && args.includes("for-each-ref") && [MAIN, LOG, ITEM].every((ref) => args.includes(ref))
+        )
       })
       expect(diagnosis.length, target.name).toBe(target.name === "mem" ? 0 : 1)
       spawn.mockRestore()
