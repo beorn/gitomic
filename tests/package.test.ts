@@ -121,7 +121,7 @@ describe("package dependency boundary", () => {
     expect(JSON.parse(stdout)).toEqual({ code: 7, stdout: "source-runner", stderr: "diagnostic" })
   })
 
-  test("depends only on the checkout lock's flock and makes isomorphic-git an optional peer", async () => {
+  test("declares the runtime dependencies and keeps isomorphic-git an optional peer", async () => {
     const packageManifest = await manifest()
 
     // @bearly/flock is the estate's one fd-held flock; @bearly/pacing is the shared retry jitter (25676);
@@ -130,6 +130,7 @@ describe("package dependency boundary", () => {
       "@bearly/cli-process": "0.1.0",
       "@bearly/flock": "^0.2.2",
       "@bearly/pacing": "^0.2.0",
+      removely: "0.5.0",
     })
     expect(packageManifest.optionalDependencies).toBeUndefined()
     expect(packageManifest.peerDependencies).toEqual({ "isomorphic-git": "^1.38.7" })

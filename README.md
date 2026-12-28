@@ -62,7 +62,7 @@ There is no hidden folder to ignore, no lock files, and no extra branches to cle
 | Apply a list of edits that each check the file first                     | `apply`                                                                              |
 | Keep an append-only log of events on one branch                          | `openEvents` from `gitomic/events`                                                   |
 | Share a repository on a server, with the server deciding who saved first | `open({ remote: "origin" })`                                                         |
-| Do the same from a shell                                                 | the `gitomic` command: `gitomic write 'repo#main' -m "edit" notes/milk.md=./milk.md` |
+| Create a file from a shell                                               | `gitomic write 'repo#main' -m "eggs" --create notes/eggs.md notes/eggs.md=./eggs.md` |
 | Run tests without git                                                    | the in-memory backend, `gitomic/mem`                                                 |
 
 The [reference](https://github.com/beorn/gitomic/blob/main/docs/reference.md) covers each of these, every command-line option, and the durability details.
