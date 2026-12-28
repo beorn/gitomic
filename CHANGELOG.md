@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.12.0 — 2026-12-28
+
+### Breaking
+
+- Writes, moves and removals now need the version you read (`--base` or `--expect`), or `--create` for a new file;
+  without it they stop with exit code 2.
+
+### Changed
+
+- Give writes, moves and removals the version you read, or mark a new file for creation.
+- In a multiline file, replace only the lines you changed.
+- Use a literal path for history. List matching paths first when you have a pattern.
+- Checkout recovery waits out short locks and preserves staged work it cannot verify.
+- Readers can reuse a local copy and fetch several events in one Git command.
+
 ## 0.11.0 — 2026-12-08
 
 Drafted 2026-10-28 and first published now; the 71 commits since the draft are summarised in the first Breaking entry and the last Added entry.
