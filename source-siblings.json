@@ -25,7 +25,7 @@
     {
       "name": "removely",
       "repository": "beorn/bearly",
-      "commit": "6045a7f141dba812c4add6d7c52cafa5213ef537",
+      "commit": "14ae2f0ea91d65e80094076dd98b39e42e2d2199",
       "directory": "packages/removely",
       "pack": true
     }
