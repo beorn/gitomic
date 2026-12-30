@@ -5,6 +5,7 @@
 - A write that changes nothing says so. The CLI names the unchanged paths on stderr, and its `--json` receipt gains
   `written` and `unchanged`; so does the library's `Committed` (`written: false` only when no commit was made). A path
   the repository's gate put back is named too. The exit code stays 0.
+- The refusal of a `replace` that spans a whole file names a command that works; the old one gave `put` a `--base`.
 
 ## 0.13.0 — 2026-12-28
 

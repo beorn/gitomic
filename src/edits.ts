@@ -76,7 +76,8 @@ export class WholeFileReplaceError extends TypeError {
   constructor(path: string, head: Oid) {
     super(
       `replace on ${path} spans the entire multi-line file at head ${head}; ` +
-        `pass only the changed block to 'replace', or use 'put --base <read-base>' (on a non-relative-only path)`,
+        `pass only the changed block to 'replace', or write the whole file with ` +
+        `"gitomic apply <address> --base <the commit you read> -m <message> put ${path} <file>"`,
     )
     this.path = path
     this.head = head

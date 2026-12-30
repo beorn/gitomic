@@ -1915,6 +1915,11 @@ describe("gitomic CLI — stale-base overwrite prevention", () => {
     ])
     expect(refused.code).toBe(2)
     expect(refused.stderr).toContain("spans the entire multi-line file")
+    const advice = /"gitomic (.+)"/u.exec(refused.stderr)?.[1] ?? ""
+    const given = { address: ADDRESS, "the commit you read": tip, message: "advised", file: tipFile }
+    const asPrinted = Object.entries(given).reduce((line, [name, value]) => line.replace(`<${name}>`, value), advice)
+    const followed = await run(backend, asPrinted.split(" "))
+    expect(followed.code, followed.stderr).toBe(0)
     expect((await run(backend, ["read", ADDRESS, "hh.hab.tsx"])).stdout).toBe("live-seats: updated\nwire-dep: old\n")
 
     // Surrounding whitespace difference on whole-file replace is also refused.
