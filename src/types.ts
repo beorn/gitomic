@@ -61,6 +61,10 @@ export type Committed = {
   kept?: KeptCopy
   /** What the candidate reported for the tree that landed (never a refusal); absent without a candidate. */
   report?: readonly string[]
+  /** False when no commit was made, so `oid` is the tip as it stood; absent when one was. */
+  written?: false
+  /** The paths the update touched that the result holds as before: already so, or put back by the candidate. */
+  unchanged?: readonly string[]
 }
 
 /**
@@ -679,6 +683,8 @@ export type SequenceStep = {
   readonly oid: Oid
   readonly committed: boolean
   readonly report?: readonly string[]
+  /** As `Committed.unchanged`. */
+  readonly unchanged?: readonly string[]
 }
 
 export type SequenceAttempt = {

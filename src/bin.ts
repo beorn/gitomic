@@ -115,9 +115,11 @@ import { invalidTreePathReason, isPublicPath } from "./path.ts"
  *   `to.md`). A PATH spelled like a clause keyword is escaped `./name`.
  *
  * Every write verb prints the landed commit oid to stdout on success — or,
- * with `--json`, a one-line `{"oid":<oid>,"retries":<n>}` receipt of the oid
- * and how many CAS retries the landing took (the output contract for an agent
- * scripting the door). `log`/`diff` support `--json` arrays; `read`/`ls`/`grep`
+ * with `--json`, a one-line `{"oid":<oid>,"retries":<n>,"written":<bool>,
+ * "unchanged":[<path>…]}` receipt (the output contract for an agent scripting
+ * the door). A write that changes nothing exits 0 with `"written":false` and
+ * the tip as it stood; `unchanged` lists the paths it named that stayed as
+ * they were, also when the repository's gate put them back. Stderr says both. `log`/`diff` support `--json` arrays; `read`/`ls`/`grep`
  * do not, and a write refusal is unchanged by it. Product output goes to
  * stdout; narration and errors go to stderr.
  *
@@ -1313,14 +1315,6 @@ async function removalPrecondition(
   return explicitExpect ?? (await snapshot.oid(path))
 }
 
-/**
- * A write verb's success output: the committed oid on its own line, or — with
- * `--json` — a one-line `{"oid":…,"retries":…,"report":[…]}` receipt of the oid,
- * how many CAS retries the landing took, and the repository gate's report (the
- * output contract for an agent scripting the door). In plain mode each report
- * line goes to stderr as `report: <line>`, so stdout stays the bare oid. A
- * refusal is unaffected: facts only on stderr, exit 3 or 4.
- */
 type ProjectOutcomeReceipt = { readonly ok: boolean; readonly kind: string; readonly error?: string }
 
 /**
@@ -1373,11 +1367,13 @@ function isSameRepository(pathA: string, pathB: string): boolean {
 
 /**
  * A write verb's success output: the committed oid on its own line, or — with
- * `--json` — a one-line `{"oid":…,"retries":…,"report":[…]}` receipt of the oid,
- * how many CAS retries the landing took, and the repository gate's report (the
+ * `--json` — a one-line `{"oid":…,"retries":…,"written":…,"unchanged":[…],"report":[…]}`
+ * receipt: how many CAS retries the landing took, whether a commit was made,
+ * which named paths stayed as they were, and the repository gate's report (the
  * output contract for an agent scripting the door). In plain mode each report
- * line goes to stderr as `report: <line>`, so stdout stays the bare oid. A
- * refusal is unaffected: facts only on stderr, exit 3 or 4.
+ * line goes to stderr as `report: <line>`, so stdout stays the bare oid. In both
+ * modes stderr names the paths that stayed as they were. A refusal is
+ * unaffected: facts only on stderr, exit 3 or 4.
  *
  * When `--checkout` is given, the `--json` receipt also carries `projection: <kind>`
  * so a caller can inspect the projection outcome directly.
@@ -1390,10 +1386,18 @@ function writeReceipt(
   projectionOutcome?: ProjectOutcomeReceipt,
 ): void {
   const report = committed.report ?? []
+  const unchanged = committed.unchanged ?? []
+  const written = committed.written !== false
+  if (!written || unchanged.length > 0) {
+    const what = written ? "unchanged in this commit" : `nothing was written, unchanged at ${committed.oid}`
+    stderr.write(`gitomic: ${[what, ...(unchanged.length === 0 ? [] : [unchanged.join(", ")])].join(": ")}\n`)
+  }
   if (asJson) {
     const receipt: Record<string, unknown> = {
       oid: committed.oid,
       retries: committed.retries,
+      written,
+      unchanged,
       report,
     }
     if (projectionOutcome !== undefined) {

@@ -303,6 +303,8 @@ export async function open(options: OpenOptions): Promise<Store> {
           oid: completed.oid,
           retries: completed.retries,
           ...(completed.value.report === undefined ? {} : { report: completed.value.report }),
+          ...(completed.value.committed ? {} : { written: false as const }),
+          ...(completed.value.unchanged === undefined ? {} : { unchanged: completed.value.unchanged }),
           ...(completed.kept === undefined ? {} : { kept: completed.kept }),
         }
       })
@@ -876,6 +878,7 @@ async function transactSequenceBody<R>(
               if (treeAttempt !== undefined) candidateTreeAttempts.set(input, treeAttempt)
               return input
             }
+            const touched = [...changes.keys()].sort()
             let report: readonly string[] | undefined
             if (candidate !== undefined) {
               const changed = [...(await settled()).keys()].sort()
@@ -901,10 +904,15 @@ async function transactSequenceBody<R>(
               report = verdict?.report === undefined ? [] : [...verdict.report]
             }
             const effective = await settled()
+            const unchanged = touched.filter((path) => !effective.has(path))
+            const receipt = {
+              ...(report === undefined ? {} : { report }),
+              ...(unchanged.length === 0 ? {} : { unchanged }),
+            }
             // With keeps the parents are the change, so an unchanged tree still commits.
             if (effective.size === 0 && keeps === undefined) {
               lastMap = map
-              return { oid: current, committed: false, ...(report === undefined ? {} : { report }) }
+              return { oid: current, committed: false, ...receipt }
             }
             const next = backendOid(
               await context.backend.writeCommit(context.repo, commitInput(effective, message.trim())),
@@ -912,7 +920,7 @@ async function transactSequenceBody<R>(
             current = next
             lastMap = map
             lastCommittedSeq = seq
-            return { oid: next, committed: true, ...(report === undefined ? {} : { report }) }
+            return { oid: next, committed: true, ...receipt }
           } finally {
             stepInFlight = false
           }

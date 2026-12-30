@@ -74,7 +74,7 @@ describe("gitomic public transaction contract", () => {
         expect(await map.keys()).toEqual([])
       }, "inspect only")
 
-      expect(result).toEqual({ oid: fixture.initial, retries: 0 })
+      expect(result).toEqual({ oid: fixture.initial, retries: 0, written: false })
       expect(await git(fixture.repo, "rev-list", "--count", "main")).toBe("1")
     } finally {
       await fixture.cleanup()

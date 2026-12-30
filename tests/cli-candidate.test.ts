@@ -56,11 +56,19 @@ async function file(name: string, content: string, mode?: number): Promise<strin
   return path
 }
 
-async function declareCheck(body: string): Promise<void> {
-  const check = await file("check.sh", `#!/bin/sh\n${body}\n`, 0o755)
+const declareCheck = (body: string) => declare("check", body)
+
+async function declareDerive(body: string): Promise<void> {
+  const store = await open({ repo: fixture.repo, ref: "main", writer: "fixture", backend })
+  await store.transact(async (map) => map.set("made/a.md", "made"), "the made file")
+  await declare("derive", body)
+}
+
+async function declare(kind: "check" | "derive", body: string): Promise<void> {
+  const command = await file(`${kind}.sh`, `#!/bin/sh\n${body}\n`, 0o755)
   const store = await open({ repo: fixture.repo, ref: "main", writer: "fixture", backend })
   const declared = await store.transact(
-    async (map) => map.set(CANDIDATE_CONFIG, `[candidate]\n\tcheck = ${check}\n`),
+    async (map) => map.set(CANDIDATE_CONFIG, `[candidate]\n\t${kind} = ${command}\n`),
     "declare the gate",
   )
   await trustAt({ repo: fixture.repo }, declared.oid)
@@ -109,6 +117,40 @@ describe("gitomic CLI — the repository's gate and one exit-code table", () => 
       "--create",
     ])
     expect(result.code).toBe(4)
+  })
+
+  /** @failure 38430: an edit the repository's gate puts back ends like a real write: exit 0, a commit id, no word. */
+  test("names the paths the gate put back, in a write that lands without them and in one that lands nothing", async () => {
+    await declareDerive(`echo '{"put":{"made/a.md":"made"}}'`)
+    const made = await file("made.md", "by hand\n")
+    const both = ["put", "made/a.md", made, "put", "docs/b.md", await file("b.md", "b\n")]
+    const base = await git(fixture.repo, "rev-parse", "main")
+
+    const partly = await run(backend, ["apply", address(), "-m", "both", "--base", base, "--json", ...both])
+    expect(partly.code, partly.stderr).toBe(0)
+    const landed = await git(fixture.repo, "rev-parse", "main")
+    expect(JSON.parse(partly.stdout)).toMatchObject({ oid: landed, written: true, unchanged: ["made/a.md"] })
+    expect(partly.stderr).toContain("gitomic: unchanged in this commit: made/a.md\n")
+
+    const none = (...json: string[]) => [
+      "apply",
+      address(),
+      "-m",
+      "one",
+      "--base",
+      landed,
+      ...json,
+      "put",
+      "made/a.md",
+      made,
+    ]
+    const json = await run(backend, none("--json"))
+    expect(json.code, json.stderr).toBe(0)
+    expect(JSON.parse(json.stdout)).toMatchObject({ oid: landed, written: false, unchanged: ["made/a.md"] })
+    const plain = await run(backend, none())
+    expect([plain.code, plain.stdout]).toEqual([0, `${landed}\n`])
+    expect(plain.stderr).toContain(`gitomic: nothing was written, unchanged at ${landed}: made/a.md\n`)
+    expect(await git(fixture.repo, "rev-parse", "main")).toBe(landed)
   })
 
   test("a landed write carries the gate's report: stderr in plain mode, a field in --json", async () => {

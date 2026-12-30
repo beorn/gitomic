@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- A write that changes nothing says so. The CLI names the unchanged paths on stderr, and its `--json` receipt gains
+  `written` and `unchanged`; so does the library's `Committed` (`written: false` only when no commit was made). A path
+  the repository's gate put back is named too. The exit code stays 0.
+
 ## 0.13.0 — 2026-12-28
 
 ### Breaking

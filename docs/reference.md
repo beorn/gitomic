@@ -94,7 +94,7 @@ const store = await open({
 })
 
 type Update = (map: GitMap, base: string) => Promise<void>
-type Committed = { oid: string; retries: number; kept?: "advanced" | "moved" | "locked" }
+type Committed = { oid: string; retries: number; kept?: "advanced" | "moved" | "locked"; written?: false; unchanged?: readonly string[] }
 type CommitProvenance = { readonly actor: string; readonly session: string; readonly generation: number; readonly run?: string }
 
 store.head(): Promise<string>            // newest commit id
@@ -650,8 +650,10 @@ Every precondition is the git BLOB oid `ls`/a prior write reports — never a ra
 
 ```sh
 $ gitomic write 'repo#main' -m edit a.md=./a --json
-{"oid":"9f3c2ab…","retries":0,"report":[]}
+{"oid":"9f3c2ab…","retries":0,"written":true,"unchanged":[],"report":[]}
 ```
+
+A write that changes nothing still exits 0, so a repeated write is safe: `"written"` is then `false` and `oid` is the tip as it stood. `"unchanged"` lists the paths the command named that stayed as they were, because the content was already there or because the repository's gate put it back; stderr names them too, with and without `--json`.
 
 **The repository's gate.** Every write verb runs the gate the repository declares in `.gitomic.conf` at the root of its tree, read from the write's base commit and never from the write itself (git-config syntax):
 
